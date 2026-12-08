@@ -75,8 +75,9 @@ def _pesos(n):
 
 async def reporte(db: AsyncSession, riesgo: dict = None) -> dict:
     """riesgo: {sku: semaforo} del requerimiento de compra, para marcar estrellas en peligro."""
-    r = await calcular(db)
-    datos = list(r["skus"].values())
+    from services import cache
+    r = await cache.memo("margen", lambda: calcular(db))
+    datos = [dict(d) for d in r["skus"].values()]
     resumen = {k: {"cuadrante": k, "nombre": v[0], "descripcion": v[1], "accion": v[2], "skus": 0, "venta": 0.0, "utilidad": 0.0} for k, v in CUADRANTES.items()}
     for d in datos:
         x = resumen[d["cuadrante"]]

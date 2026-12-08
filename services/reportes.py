@@ -95,10 +95,12 @@ async def resumen(db: AsyncSession, canales=None) -> dict:
         if real12 > 0:
             var = plan12 / real12 - 1
             lect.append(f"El plan de los próximos 12 meses suma {_fmt(plan12)} piezas ({_pesos(monto_plan12)}), "
-                        f"{'por encima' if var >= 0 else 'por debajo'} de los últimos 12 meses reales en {abs(var) * 100:.0f} %.")
+                        + ("prácticamente igual que los últimos 12 meses reales." if abs(var) < 0.01 else
+                           f"{'por encima' if var >= 0 else 'por debajo'} de los últimos 12 meses reales en {abs(var) * 100:.0f} %."))
         if real_prev12 > 0 and real12 > 0:
             g = real12 / real_prev12 - 1
-            lect.append(f"La demanda real de los últimos 12 meses {'creció' if g >= 0 else 'cayó'} {abs(g) * 100:.0f} % contra los 12 meses anteriores.")
+            lect.append("La demanda real de los últimos 12 meses se mantuvo prácticamente igual que en los 12 meses anteriores." if abs(g) < 0.01 else
+                        f"La demanda real de los últimos 12 meses {'creció' if g >= 0 else 'cayó'} {abs(g) * 100:.0f} % contra los 12 meses anteriores.")
         if tot_canal and plan12 > 0:
             c1 = max(tot_canal, key=tot_canal.get)
             lect.append(f"{c1} concentra el {tot_canal[c1] / plan12 * 100:.0f} % del plan en piezas.")

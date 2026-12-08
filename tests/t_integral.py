@@ -188,6 +188,11 @@ async def main():
             base = (await c.get("/api/forecast/compras?sku=REF-200", headers=H)).json()["filas"][0]
             ok(sim["demanda_cobertura"] > base["demanda_cobertura"] * 1.9, "simulacion duplica la demanda")
 
+            sr = (await c.get("/api/forecast/series?por_pagina=10", headers=H)).json()
+            ok(sr["total"] >= 4 and len(sr["series"]) >= 4 and len(sr["periodos"]) == 12 and sr["series"][0]["meses"], "plan paginado por serie")
+            sr2 = (await c.get("/api/forecast/series?texto=Producto 1", headers=H)).json()
+            ok(any(x["sku"] == "SEM-100" for x in sr2["series"]), "busqueda por descripcion")
+
             # ---- permisos por canal ----
             await c.post("/api/auth/usuarios", headers=H, json={"usuario": "gerente1", "password": "clave-gerente", "rol": "gerente", "canales": ["E-commerce"]})
             g = await c.post("/api/auth/login", json={"usuario": "gerente1", "password": "clave-gerente"})
@@ -236,6 +241,8 @@ async def main():
                 db.add(vieja); await db.flush()
                 db.add(ForecastValor(corrida_id=vieja.id, sku="REF-200", canal="Mayoreo", periodo=ULT, p10=3, p50=6, p90=9, metodo="suavizado"))
                 await db.commit()
+            from services import cache as _cache
+            _cache.limpiar()
             for r in ("resumen", "precision", "inventario", "perdidas", "abc-xyz"):
                 x = await c.get(f"/api/reportes/{r}", headers=H)
                 ok(x.status_code == 200 and x.json().get("lecturas"), f"reporte {r} con lecturas {x.text[:160]}")
@@ -254,6 +261,8 @@ async def main():
                 for sku_, costo_ in (("SEM-100", 400), ("REF-200", 900), ("REF-300", 300)):
                     p_ = await db.get(Producto, sku_); p_.costo = costo_
                 await db.commit()
+            from services import cache as _cache
+            _cache.limpiar()   # se cambio la base por fuera de la API
             mg = (await c.get("/api/reportes/margen", headers=H)).json()
             cu = {x["sku"]: x["cuadrante"] for x in mg["skus"]}
             ok(cu.get("SEM-100") == "estrella", f"SEM-100 (mucha venta, 60 % margen) es estrella {cu}")

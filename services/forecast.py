@@ -86,14 +86,17 @@ async def corrida_vigente(db):
     return (await db.execute(select(ForecastCorrida).where(ForecastCorrida.vigente == True).order_by(ForecastCorrida.id.desc()).limit(1))).scalar_one_or_none()  # noqa: E712
 
 
-async def plan(db: AsyncSession, sku: str = None, canal: str = None, canales: set = None, desde: str = None, hasta: str = None, texto: str = None, limite: int = 5000) -> dict:
+async def plan(db: AsyncSession, sku: str = None, canal: str = None, canales: set = None, desde: str = None, hasta: str = None, texto: str = None, limite: int = 5000, skus: list = None) -> dict:
     """Plan de demanda = forecast p50, sustituido por el ultimo ajuste aprobado del mismo sku/canal/periodo."""
     c = await corrida_vigente(db)
     if not c:
         return {"corrida": None, "filas": []}
-    q = select(ForecastValor).where(ForecastValor.corrida_id == c.id)
+    FV = ForecastValor
+    q = select(FV.sku, FV.canal, FV.periodo, FV.p10, FV.p50, FV.p90, FV.metodo, FV.error_prueba, FV.clase_abc, FV.clase_xyz).where(FV.corrida_id == c.id)
     if sku:
         q = q.where(ForecastValor.sku == sku)
+    if skus:
+        q = q.where(ForecastValor.sku.in_(list(skus)))
     if canal:
         q = q.where(ForecastValor.canal == canal)
     if canales is not None:
@@ -104,11 +107,13 @@ async def plan(db: AsyncSession, sku: str = None, canal: str = None, canales: se
         q = q.where(ForecastValor.periodo <= hasta)
     if texto:
         q = q.where(ForecastValor.sku.ilike(f"%{texto.strip()}%"))
-    valores = list((await db.execute(q.order_by(ForecastValor.sku, ForecastValor.canal, ForecastValor.periodo).limit(limite))).scalars())
+    valores = (await db.execute(q.order_by(FV.sku, FV.canal, FV.periodo).limit(limite))).all()
     claves = {(v.sku, v.canal) for v in valores}
     ap_, bo_ = {}, {}
     if claves:
-        qa = select(Ajuste).where(Ajuste.estado.in_(["aprobado", "borrador"]), Ajuste.sku.in_(list({k[0] for k in claves})))
+        qa = select(Ajuste).where(Ajuste.estado.in_(["aprobado", "borrador"]))
+        if len({k[0] for k in claves}) <= 500:
+            qa = qa.where(Ajuste.sku.in_(list({k[0] for k in claves})))
         for a in (await db.execute(qa.order_by(Ajuste.id))).scalars():
             (ap_ if a.estado == "aprobado" else bo_)[(a.sku, a.canal, a.periodo)] = a   # el mas reciente gana
     filas = []
@@ -132,17 +137,37 @@ async def _ultimo_stock(db) -> dict:
     return dict(out), {k: v.isoformat() for k, v in cortes.items()}
 
 
-def semaforo(disponible, ss, punto_reorden):
+def semaforo(disponible, ss, punto_reorden, en_camino=0.0):
+    """Sin stock y stock de seguridad se miden con lo fisico; el reorden con la posicion de inventario
+    (disponible + en camino), porque una OC ya colocada cubre el tiempo de entrega."""
     if disponible <= 0:
         return "sin_stock"
     if ss > 0 and disponible <= ss:
         return "en_seguridad"
-    if disponible <= punto_reorden:
+    if disponible + en_camino <= punto_reorden:
         return "reordenar"
     return "ok"
 
 
 async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, canal_factor: str = None, solo_alertas: bool = False, texto: str = None, solo_estrellas: bool = False) -> dict:
+    """Sin simulacion se calcula una sola vez para todos los SKU (cache) y se filtra en memoria."""
+    if factor == 1.0 and not canal_factor:
+        from services import cache
+        base = await cache.memo("requerimiento", lambda: _requerimiento(db))
+        filas = base["filas"]
+        if sku:
+            filas = [f for f in filas if f["sku"] == sku] or (await _requerimiento(db, sku=sku))["filas"]
+        if texto:
+            filas = [f for f in filas if texto.strip().upper() in f["sku"].upper()]
+        if solo_alertas:
+            filas = [f for f in filas if f["semaforo"] != "ok" or f["linea_urgente"] > 0]
+        if solo_estrellas:
+            filas = [f for f in filas if f.get("cuadrante") == "estrella"]
+        return {**base, "filas": filas}
+    return await _requerimiento(db, sku, factor, canal_factor, solo_alertas, texto, solo_estrellas)
+
+
+async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, canal_factor: str = None, solo_alertas: bool = False, texto: str = None, solo_estrellas: bool = False) -> dict:
     """Requerimiento de compra por SKU.
     linea_demanda = max(0, demanda_cobertura - excedente)   donde excedente = max(0, disponible + en_camino - ss)
     linea_urgente = max(0, ss - (disponible + en_camino))   reposicion del stock de seguridad
@@ -175,7 +200,8 @@ async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, 
     prods = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_(list(skus))))).scalars()} if skus else {}
     periodos = sorted({p for d in demanda.values() for p in d})
     from services import margen
-    cuad = {k: v["cuadrante"] for k, v in (await margen.calcular(db))["skus"].items()}
+    from services import cache
+    cuad = {k: v["cuadrante"] for k, v in (await cache.memo("margen", lambda: margen.calcular(db)))["skus"].items()}
     if solo_estrellas:
         skus = {s for s in skus if cuad.get(s) == "estrella"}
     filas = []
@@ -190,7 +216,7 @@ async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, 
         urgente = max(0.0, ssv - (disp + cam))
         lin_dem = max(0.0, dem_cob - excedente)
         pr = ssv + dem_lt
-        sem = semaforo(disp, ssv, pr)
+        sem = semaforo(disp, ssv, pr, cam)
         if solo_alertas and sem == "ok" and urgente == 0:
             continue
         sugerencia = ""

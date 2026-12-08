@@ -2,6 +2,8 @@ import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from services import cache
 from sqlalchemy import select
 from database import Base, engine, AsyncSessionLocal
 from models import Usuario, Canal
@@ -18,6 +20,7 @@ async def lifespan(app):
     async with engine.begin() as c:
         await c.run_sync(Base.metadata.create_all)
     await _inicial()
+    cache.precalentar(_calentar)
     yield
 
 
@@ -46,6 +49,27 @@ if os.getenv("CORS_ESTRICTO") == "1":
 else:
     # Autenticacion por cabecera Authorization (sin cookies): abierto mientras se estabiliza el despliegue.
     app.add_middleware(CORSMiddleware, allow_origin_regex=".*", allow_methods=["*"], allow_headers=["*"])
+
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+@app.middleware("http")
+async def _vaciar_cache(request, call_next):
+    """Cualquier escritura exitosa invalida los calculos guardados."""
+    r = await call_next(request)
+    if request.method not in ("GET", "HEAD", "OPTIONS") and r.status_code < 400:
+        cache.limpiar()
+        cache.precalentar(_calentar)
+    return r
+
+
+async def _calentar():
+    from routers.tablero import _tablero
+    from services import forecast, reportes
+    async with AsyncSessionLocal() as db:
+        await cache.memo(("tablero", None), lambda: _tablero(db, None))
+        await cache.memo(("resumen", None), lambda: reportes.resumen(db, None))
+
 
 app.include_router(r_auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(admin.router, prefix="/api/admin", tags=["admin"])

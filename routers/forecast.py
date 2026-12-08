@@ -2,7 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
-from models import ForecastCorrida, Usuario
+from models import ForecastCorrida, ForecastValor, Producto, Usuario
+from sqlalchemy import func
 from auth import planeacion, lectura, bitacora, canales_de, puede_canal
 from services import forecast
 from services.util import sumar_meses, ultimo_mes_cerrado
@@ -61,3 +62,52 @@ async def compras(sku: str = "", texto: str = "", solo_alertas: bool = False, so
     if not 0 <= factor <= 5:
         raise HTTPException(400, "El factor de simulación debe estar entre 0 y 5.")
     return await forecast.requerimiento(db, sku=sku or None, factor=factor, canal_factor=canal_factor or None, solo_alertas=solo_alertas, texto=texto or None, solo_estrellas=solo_estrellas)
+
+
+@router.get("/series")
+async def series(texto: str = "", canal: str = "", abc: str = "", pagina: int = 1, por_pagina: int = 50, orden: str = "sku",
+                 db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Plan paginado por serie (SKU x canal) con los 12 meses en columnas. Busca por SKU o descripcion."""
+    if canal and not puede_canal(u, canal):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+    c = await forecast.corrida_vigente(db)
+    if not c:
+        return {"corrida": None, "periodos": [], "total": 0, "series": []}
+    FV = ForecastValor
+    q = select(FV.sku, FV.canal, func.sum(FV.p50).label("tot")).where(FV.corrida_id == c.id)
+    permitidos = canales_de(u)
+    if permitidos is not None:
+        q = q.where(FV.canal.in_(list(permitidos)))
+    if canal:
+        q = q.where(FV.canal == canal)
+    if abc in ("A", "B", "C"):
+        q = q.where(FV.clase_abc == abc)
+    if texto.strip():
+        t = f"%{texto.strip()}%"
+        q = q.where(FV.sku.ilike(t) | FV.sku.in_(select(Producto.sku).where(Producto.descripcion.ilike(t))))
+    q = q.group_by(FV.sku, FV.canal)
+    total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar()
+    q = q.order_by(func.sum(FV.p50).desc(), FV.sku) if orden == "volumen" else q.order_by(FV.sku, FV.canal)
+    por_pagina = max(10, min(200, por_pagina))
+    claves = [(s_, c_) for s_, c_, _ in (await db.execute(q.offset((max(1, pagina) - 1) * por_pagina).limit(por_pagina))).all()]
+    desde = sumar_meses(c.ultimo_mes_cerrado, 1)
+    hasta = sumar_meses(desde, 11)
+    skus = list({k[0] for k in claves})
+    set_claves = set(claves)
+    filas = (await forecast.plan(db, canales=permitidos, desde=desde, hasta=hasta, skus=skus, limite=100000))["filas"] if skus else []
+    desc = {p.sku: p.descripcion for p in (await db.execute(select(Producto).where(Producto.sku.in_(skus)))).scalars()} if skus else {}
+    por = {}
+    for f in filas:
+        k = (f["sku"], f["canal"])
+        if k not in set_claves:
+            continue
+        x = por.setdefault(k, {"sku": f["sku"], "canal": f["canal"], "descripcion": desc.get(f["sku"], ""), "metodo": f["metodo"], "error_prueba": f["error_prueba"],
+                               "abc": f["abc"], "xyz": f["xyz"], "meses": {}, "total": 0.0, "pendientes": 0})
+        x["meses"][f["periodo"]] = {"plan": f["plan"], "p10": f["p10"], "p50": f["p50"], "p90": f["p90"], "ajustado": f["ajustado"], "pendiente": f["ajuste_pendiente"]}
+        x["total"] += f["plan"] or 0
+        if f["ajuste_pendiente"] is not None:
+            x["pendientes"] += 1
+    return {"corrida": {"id": c.id, "fecha": c.fecha.isoformat() if c.fecha else None, "ultimo_mes_cerrado": c.ultimo_mes_cerrado},
+            "periodos": [sumar_meses(desde, k) for k in range(12)], "total": total, "pagina": pagina, "por_pagina": por_pagina,
+            "series": [por[k] for k in claves if k in por]}
+
