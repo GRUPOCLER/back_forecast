@@ -23,7 +23,21 @@ async def correr(db: AsyncSession = Depends(get_db), u: Usuario = Depends(planea
 @router.get("/corridas")
 async def corridas(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
     return [{"id": c.id, "fecha": c.fecha.isoformat() if c.fecha else None, "usuario": c.usuario, "ultimo_mes_cerrado": c.ultimo_mes_cerrado,
-             "series": c.series, "vigente": c.vigente} for c in (await db.execute(select(ForecastCorrida).order_by(ForecastCorrida.id.desc()).limit(24))).scalars()]
+             "series": c.series, "vigente": c.vigente, "oficial": bool(c.oficial)} for c in (await db.execute(select(ForecastCorrida).order_by(ForecastCorrida.id.desc()).limit(24))).scalars()]
+
+
+@router.post("/corridas/{cid}/oficial")
+async def marcar_oficial(cid: int, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+    """Solo puede haber un forecast oficial por mes: el que se usa para medir la precision."""
+    from sqlalchemy import update
+    c = (await db.execute(select(ForecastCorrida).where(ForecastCorrida.id == cid))).scalar_one_or_none()
+    if not c:
+        raise HTTPException(404, "Corrida no encontrada.")
+    await db.execute(update(ForecastCorrida).where(ForecastCorrida.ultimo_mes_cerrado == c.ultimo_mes_cerrado).values(oficial=False))
+    c.oficial = True
+    await db.commit()
+    await bitacora(db, u.usuario, "forecast_oficial", f"corrida {cid} (historia hasta {c.ultimo_mes_cerrado})")
+    return {"ok": True}
 
 
 @router.get("/plan")

@@ -1,5 +1,5 @@
 """Forecast, plan de demanda, requerimiento de compra y deteccion de ventas atipicas (sobre la base de datos)."""
-import json, os
+import json, math, os
 from collections import defaultdict
 from datetime import timedelta
 from sqlalchemy import select, func, update, and_
@@ -15,6 +15,8 @@ LEAD_TIME_MESES = float(os.getenv("LEAD_TIME_MESES", "4"))
 COBERTURA_MESES = int(os.getenv("COBERTURA_MESES", "4"))       # cuantos meses de plan cubre una compra (cuatrimestre)
 ATIPICA_K = float(os.getenv("ATIPICA_K", "3"))
 ATIPICA_MONTO_MIN = float(os.getenv("ATIPICA_MONTO_MIN", "20000"))
+# nivel de servicio objetivo por clase ABC: probabilidad de no quedarse sin stock durante el tiempo de entrega
+NIVEL_SERVICIO = {"A": float(os.getenv("NIVEL_SERVICIO_A", "0.97")), "B": float(os.getenv("NIVEL_SERVICIO_B", "0.95")), "C": float(os.getenv("NIVEL_SERVICIO_C", "0.90"))}
 
 
 async def historia(db: AsyncSession, hasta: str = None, meses: int = MESES_HISTORIA, sku: str = None, canal: str = None, con_perdidas: bool = True, con_topes: bool = True) -> tuple:
@@ -77,9 +79,13 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
         await db.execute(insert(ForecastValor), filas[i:i + 5000])
     await db.execute(update(ForecastCorrida).where(ForecastCorrida.id != corrida.id).values(vigente=False))
     corrida.vigente, corrida.series = True, n
+    # la primera corrida con datos de un mes cerrado queda como forecast oficial del mes siguiente
+    ya = (await db.execute(select(ForecastCorrida.id).where(and_(ForecastCorrida.ultimo_mes_cerrado == hasta, ForecastCorrida.oficial == True,  # noqa: E712
+                                                                 ForecastCorrida.id != corrida.id)).limit(1))).scalar()
+    corrida.oficial = ya is None
     corrida.resumen = json.dumps({"metodos": metodos, "desde": futuros[0], "hasta": futuros[-1]}, ensure_ascii=False)
     await db.commit()
-    return {"corrida": corrida.id, "series": n, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
+    return {"corrida": corrida.id, "oficial": corrida.oficial, "series": n, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
 
 
 async def corrida_vigente(db):
@@ -199,6 +205,19 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
         skus = {s for s in skus if texto.strip().upper() in s.upper()}
     prods = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_(list(skus))))).scalars()} if skus else {}
     periodos = sorted({p for d in demanda.values() for p in d})
+    # variabilidad mensual de la demanda (ultimos 12 meses, todos los canales) y clase ABC: base del stock de seguridad sugerido
+    import statistics
+    _, hist12, _ = await historia(db, meses=12, sku=sku)
+    por_sku = defaultdict(lambda: [0.0] * 12)
+    for (s_, _c), y in hist12.items():
+        for i, v in enumerate(y[-12:]):
+            por_sku[s_][i] += v
+    abc = {}
+    vig = await corrida_vigente(db)
+    if vig:
+        for s_, a in (await db.execute(select(ForecastValor.sku, ForecastValor.clase_abc).where(ForecastValor.corrida_id == vig.id).distinct())).all():
+            abc[s_] = a or "C"
+    z = {k: statistics.NormalDist().inv_cdf(v) for k, v in NIVEL_SERVICIO.items()}
     from services import margen
     from services import cache
     cuad = {k: v["cuadrante"] for k, v in (await cache.memo("margen", lambda: margen.calcular(db)))["skus"].items()}
@@ -217,6 +236,18 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
         lin_dem = max(0.0, dem_cob - excedente)
         pr = ssv + dem_lt
         sem = semaforo(disp, ssv, pr, cam)
+        y12 = por_sku.get(s)
+        sigma = statistics.pstdev(y12) if y12 and sum(y12) > 0 else 0.0
+        clase = abc.get(s, "C")
+        ss_sug = math.ceil(z[clase] * sigma * math.sqrt(lt)) if sigma > 0 else 0
+        if ss_sug <= 0:
+            ss_eval = "sin_dato"
+        elif ssv < ss_sug * 0.7:
+            ss_eval = "bajo"
+        elif ssv > ss_sug * 1.5:
+            ss_eval = "alto"
+        else:
+            ss_eval = "adecuado"
         if solo_alertas and sem == "ok" and urgente == 0:
             continue
         sugerencia = ""
@@ -229,7 +260,8 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
                       "demanda_mensual": round(prom, 2), "demanda_cobertura": round(dem_cob, 2), "punto_reorden": round(pr, 2),
                       "linea_demanda": round(lin_dem, 2), "linea_urgente": round(urgente, 2), "total": round(lin_dem + urgente, 2),
                       "monto_estimado": round((lin_dem + urgente) * (p.costo if p and p.costo else 0), 2),
-                      "semaforo": sem, "cuadrante": cuad.get(s), "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
+                      "semaforo": sem, "cuadrante": cuad.get(s), "clase_abc": clase, "ss_sugerido": ss_sug, "ss_evaluacion": ss_eval,
+                      "nivel_servicio": NIVEL_SERVICIO[clase], "desviacion_mensual": round(sigma, 2), "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
     orden = {"sin_stock": 0, "en_seguridad": 1, "reordenar": 2, "ok": 3}
     # dentro del mismo semaforo, las estrellas (mucha venta y mucho margen) van primero
     filas.sort(key=lambda f: (orden[f["semaforo"]], f["cuadrante"] != "estrella", -f["total"]))

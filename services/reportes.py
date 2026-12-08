@@ -121,7 +121,11 @@ async def resumen(db: AsyncSession, canales=None) -> dict:
 async def precision(db: AsyncSession, canales=None) -> dict:
     """Forecast a un mes contra lo real, para los meses ya cerrados que tuvieron una corrida el mes anterior.
     Ademas, el error de la prueba contra meses pasados de la corrida vigente (disponible desde el primer dia)."""
-    corridas = {c.ultimo_mes_cerrado: c for c in (await db.execute(select(ForecastCorrida).order_by(ForecastCorrida.id))).scalars()}
+    corridas = {}
+    for c in (await db.execute(select(ForecastCorrida).order_by(ForecastCorrida.id))).scalars():
+        # gana la oficial; si no hubo, la primera del mes (nunca una recalculada despues)
+        if c.ultimo_mes_cerrado not in corridas or (c.oficial and not corridas[c.ultimo_mes_cerrado].oficial):
+            corridas[c.ultimo_mes_cerrado] = c
     hasta = ultimo_mes_cerrado()
     meses = []
     por_canal = defaultdict(lambda: {"real": 0.0, "error": 0.0, "sesgo": 0.0, "forecast": 0.0})
@@ -129,13 +133,21 @@ async def precision(db: AsyncSession, canales=None) -> dict:
         c = corridas.get(sumar_meses(per, -1))
         if not c:
             continue
-        fq = select(ForecastValor.sku, ForecastValor.canal, ForecastValor.p50).where(and_(ForecastValor.corrida_id == c.id, ForecastValor.periodo == per))
-        fc = {(s, ca): float(v or 0) for s, ca, v in (await db.execute(fq)).all() if canales is None or ca in canales}
+        fq = select(ForecastValor.sku, ForecastValor.canal, ForecastValor.p50, ForecastValor.p10, ForecastValor.p90).where(and_(ForecastValor.corrida_id == c.id, ForecastValor.periodo == per))
+        fc, rangos = {}, {}
+        for s, ca, v, lo, hi in (await db.execute(fq)).all():
+            if canales is None or ca in canales:
+                fc[(s, ca)] = float(v or 0)
+                rangos[(s, ca)] = (float(lo or 0), float(hi or 0))
         rq = select(Venta.sku, Venta.canal, func.sum(Venta.cantidad)).where(Venta.periodo == per).group_by(Venta.sku, Venta.canal)
         real = {(s, ca): float(v or 0) for s, ca, v in (await db.execute(rq)).all() if canales is None or ca in canales}
         # el plan aprobado de ese mes (para medir si los ajustes ayudaron)
         aj = {(a.sku, a.canal): a.cantidad for a in (await db.execute(select(Ajuste).where(and_(Ajuste.periodo == per, Ajuste.estado == "aprobado")).order_by(Ajuste.id))).scalars()}
         tot_r = tot_e = tot_s = tot_f = tot_ep = 0.0
+        dentro = total_rangos = 0
+        for k, (lo, hi) in rangos.items():
+            total_rangos += 1
+            dentro += lo <= real.get(k, 0.0) <= hi
         for k in set(fc) | set(real):
             r, f = real.get(k, 0.0), fc.get(k, 0.0)
             pl = aj.get(k, f)
@@ -144,7 +156,8 @@ async def precision(db: AsyncSession, canales=None) -> dict:
             pc["real"] += r; pc["error"] += abs(r - f); pc["sesgo"] += f - r; pc["forecast"] += f
         if tot_r > 0:
             meses.append({"periodo": per, "real": round(tot_r, 1), "forecast": round(tot_f, 1), "wape": round(tot_e / tot_r, 4),
-                          "sesgo": round(tot_s / tot_r, 4), "wape_plan": round(tot_ep / tot_r, 4), "con_ajustes": bool(aj)})
+                          "sesgo": round(tot_s / tot_r, 4), "wape_plan": round(tot_ep / tot_r, 4), "con_ajustes": bool(aj),
+                          "cobertura": round(dentro / total_rangos, 4) if total_rangos else None, "oficial": bool(c.oficial)})
     canal_out = [{"canal": c, "wape": round(v["error"] / v["real"], 4), "sesgo": round(v["sesgo"] / v["real"], 4), "real": round(v["real"], 1)}
                  for c, v in por_canal.items() if v["real"] > 0]
     # prueba contra meses pasados de la corrida vigente (ponderada por volumen)
@@ -169,6 +182,12 @@ async def precision(db: AsyncSession, canales=None) -> dict:
         u = meses[-1]
         lect.append(f"En {_mes(u['periodo'])} el forecast tuvo un error de {u['wape'] * 100:.0f} % y un sesgo de {u['sesgo'] * 100:+.0f} % "
                     f"({'pronosticó de más' if u['sesgo'] > 0 else 'pronosticó de menos'}).")
+        cob = [m["cobertura"] for m in meses if m["cobertura"] is not None]
+        if cob:
+            prom = sum(cob) / len(cob)
+            lect.append(f"La demanda real cayó dentro del rango probable en {prom * 100:.0f} % de las series (lo esperado es cerca de 80 %). "
+                        + ("El rango es confiable." if 0.7 <= prom <= 0.9 else "El rango es demasiado estrecho: hay más sorpresas de las que el forecast anticipa." if prom < 0.7
+                           else "El rango es más ancho de lo necesario."))
         con = [m for m in meses if m["con_ajustes"]]
         if con:
             mejora = sum(m["wape"] - m["wape_plan"] for m in con) / len(con)
@@ -209,6 +228,16 @@ async def inventario(db: AsyncSession) -> dict:
         detalle.append({"sku": f["sku"], "descripcion": f["descripcion"], "disponible": f["disponible"], "demanda_mensual": dm,
                         "cobertura_meses": round(cob, 1) if cob is not None else None, "valor": round(valor, 2), "cubeta": k, "semaforo": f["semaforo"]})
     total = sum(a["valor"] for a in agg.values())
+    # stock de seguridad de Odoo contra el sugerido por variabilidad
+    ss_eval = {"bajo": 0, "adecuado": 0, "alto": 0, "sin_dato": 0}
+    ss_bajo = []
+    for f in req["filas"]:
+        ss_eval[f.get("ss_evaluacion", "sin_dato")] += 1
+        if f.get("ss_evaluacion") == "bajo":
+            ss_bajo.append({"sku": f["sku"], "descripcion": f["descripcion"], "clase": f.get("clase_abc"), "cuadrante": f.get("cuadrante"),
+                            "ss_actual": f["stock_seguridad"], "ss_sugerido": f["ss_sugerido"], "semaforo": f["semaforo"]})
+    orden_c = {"A": 0, "B": 1, "C": 2}
+    ss_bajo.sort(key=lambda x: (x["cuadrante"] != "estrella", orden_c.get(x["clase"], 3), -(x["ss_sugerido"] - x["ss_actual"])))
     exceso = [d for d in detalle if d["cubeta"] in ("mas_12", "sin_demanda")]
     valor_exceso = sum(d["valor"] for d in exceso)
     lect = []
@@ -219,12 +248,15 @@ async def inventario(db: AsyncSession) -> dict:
     riesgo = agg["sin_stock"]["skus"] + agg["menos_1"]["skus"]
     if riesgo:
         lect.append(f"{_n(riesgo, 'SKU con demanda tiene', 'SKU con demanda tienen')} menos de un mes de cobertura o ya están en cero.")
+    if ss_eval["bajo"]:
+        a_bajo = sum(1 for x in ss_bajo if x["clase"] == "A")
+        lect.append(f"{ss_eval['bajo']:,} SKU tienen en Odoo un stock de seguridad menor al que sugiere su variabilidad ({a_bajo} de clase A): son los más expuestos a quedarse sin stock.")
     if not detalle:
         lect.append("Sin datos de stock todavía: sincroniza Odoo o sube los archivos semanales.")
     return {"cubetas": [{**a, "valor": round(a["valor"], 2)} for a in agg.values()], "valor_total": round(total, 2),
             "exceso": sorted(exceso, key=lambda d: -d["valor"])[:25],
             "riesgo": sorted([d for d in detalle if d["cubeta"] in ("sin_stock", "menos_1")], key=lambda d: -d["demanda_mensual"])[:25],
-            "lecturas": lect, "exceso_meses": EXCESO_MESES}
+            "ss_evaluacion": ss_eval, "ss_bajo": ss_bajo[:50], "lecturas": lect, "exceso_meses": EXCESO_MESES}
 
 
 async def perdidas(db: AsyncSession, meses: int = 6, canales=None) -> dict:

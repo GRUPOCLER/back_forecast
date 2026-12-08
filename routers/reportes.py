@@ -36,8 +36,13 @@ async def abc_xyz(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectu
 
 
 @router.get("/margen")
-async def margen_rotacion(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+async def margen_rotacion(canal: str = "", db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    from fastapi import HTTPException
+    from auth import puede_canal
+    if canal and not puede_canal(u, canal):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+
     async def calc():
         req = await forecast.requerimiento(db)
-        return await margen.reporte(db, {f["sku"]: f["semaforo"] for f in req["filas"]})
-    return await cache.memo("reporte_margen", calc)
+        return await margen.reporte(db, {f["sku"]: f["semaforo"] for f in req["filas"]}, canal or None)
+    return await cache.memo(("reporte_margen", canal), calc)

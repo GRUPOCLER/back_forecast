@@ -145,6 +145,7 @@ class ForecastCorrida(Base):
     horizonte = Column(Integer)
     series = Column(Integer)
     vigente = Column(Boolean, default=True, index=True)
+    oficial = Column(Boolean, default=False)          # forecast oficial del mes (contra el que se mide la precision)
     resumen = Column(Text)
 
 

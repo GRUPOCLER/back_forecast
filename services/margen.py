@@ -35,12 +35,16 @@ def _percentil(vals, p):
     return v[i] + (v[min(i + 1, len(v) - 1)] - v[i]) * (k - i)
 
 
-async def calcular(db: AsyncSession) -> dict:
-    """Devuelve {'skus': {sku: {...}}, 'corte_volumen', 'corte_margen', 'sin_costo': [...]}."""
+async def calcular(db: AsyncSession, canal: str = None) -> dict:
+    """Devuelve {'skus': {sku: {...}}, 'corte_volumen', 'corte_margen', 'sin_costo': [...]}.
+    Con canal: la matriz se calcula solo con las ventas de ese canal (sus propios cortes)."""
     hasta = ultimo_mes_cerrado()
     desde = sumar_meses(hasta, -11)
     q = select(Venta.sku, func.sum(Venta.cantidad), func.sum(Venta.monto)).where(
-        and_(Venta.periodo >= desde, Venta.periodo <= hasta)).group_by(Venta.sku)
+        and_(Venta.periodo >= desde, Venta.periodo <= hasta))
+    if canal:
+        q = q.where(Venta.canal == canal)
+    q = q.group_by(Venta.sku)
     ventas = {s: (float(c or 0), float(m or 0)) for s, c, m in (await db.execute(q)).all()}
     prods = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_(list(ventas))))).scalars()} if ventas else {}
     datos, sin_costo = {}, []
@@ -53,7 +57,7 @@ async def calcular(db: AsyncSession) -> dict:
             sin_costo.append(sku)
             continue
         utilidad = monto - cant * costo
-        datos[sku] = {"sku": sku, "descripcion": p.descripcion if p else "", "piezas": round(cant, 2), "venta": round(monto, 2),
+        datos[sku] = {"sku": sku, "descripcion": p.descripcion if p else "", "categoria": (p.categoria if p else "") or "Sin categoría", "piezas": round(cant, 2), "venta": round(monto, 2),
                       "utilidad": round(utilidad, 2), "margen": round(utilidad / monto, 4)}
     if not datos:
         return {"skus": {}, "corte_volumen": 0, "corte_margen": 0, "sin_costo": sin_costo, "desde": desde, "hasta": hasta}
@@ -73,10 +77,10 @@ def _pesos(n):
     return f"${n / 1e6:,.1f} M" if abs(n) >= 1e6 else f"${n / 1e3:,.0f} mil" if abs(n) >= 1e3 else f"${n:,.0f}"
 
 
-async def reporte(db: AsyncSession, riesgo: dict = None) -> dict:
+async def reporte(db: AsyncSession, riesgo: dict = None, canal: str = None) -> dict:
     """riesgo: {sku: semaforo} del requerimiento de compra, para marcar estrellas en peligro."""
     from services import cache
-    r = await cache.memo("margen", lambda: calcular(db))
+    r = await cache.memo(("margen", canal) if canal else "margen", lambda: calcular(db, canal))
     datos = [dict(d) for d in r["skus"].values()]
     resumen = {k: {"cuadrante": k, "nombre": v[0], "descripcion": v[1], "accion": v[2], "skus": 0, "venta": 0.0, "utilidad": 0.0} for k, v in CUADRANTES.items()}
     for d in datos:
@@ -106,6 +110,6 @@ async def reporte(db: AsyncSession, riesgo: dict = None) -> dict:
             lect.append(f"{rv['skus']} SKU con poca venta y poco margen generan {_pesos(rv['venta'])} de venta: revisar si conviene manejarlos bajo pedido.")
     if r["sin_costo"]:
         lect.append(f"{len(r['sin_costo'])} SKU con venta {'no tiene' if len(r['sin_costo']) == 1 else 'no tienen'} costo registrado y no se {'pudo' if len(r['sin_costo']) == 1 else 'pudieron'} clasificar.")
-    return {"desde": r["desde"], "hasta": r["hasta"], "corte_volumen": r["corte_volumen"], "corte_margen": r["corte_margen"],
+    return {"canal": canal, "categorias": sorted({d["categoria"] for d in datos}), "desde": r["desde"], "hasta": r["hasta"], "corte_volumen": r["corte_volumen"], "corte_margen": r["corte_margen"],
             "cuadrantes": [{**x, "venta": round(x["venta"], 2), "utilidad": round(x["utilidad"], 2)} for x in resumen.values()],
             "skus": sorted(datos, key=lambda d: -d["utilidad"]), "sin_costo": r["sin_costo"][:100], "sin_costo_total": len(r["sin_costo"]), "lecturas": lect}

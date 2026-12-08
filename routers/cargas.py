@@ -72,6 +72,11 @@ async def tarea_nocturna(x_tareas_token: str = Header("")):
     async with AsyncSessionLocal() as db:
         r = await sincronizar.sincronizar_odoo(db, "tarea-nocturna", meses=3)
         r["atipicas"] = await forecast.detectar_atipicas(db)
+        # primeros dias del mes: si aun no hay forecast con el mes recien cerrado, se calcula y queda como oficial
+        from models import ForecastCorrida
+        from services.util import ultimo_mes_cerrado
+        if hoy().day <= 3 and not (await db.execute(select(ForecastCorrida.id).where(ForecastCorrida.ultimo_mes_cerrado == ultimo_mes_cerrado()).limit(1))).scalar():
+            r["forecast"] = await forecast.correr(db, "tarea-nocturna")
         return r
 
 

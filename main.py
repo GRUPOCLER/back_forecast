@@ -19,6 +19,8 @@ CANALES_INICIALES = ["Mayoreo", "Telemarketing", "E-commerce", "EFCO", "Surtidor
 async def lifespan(app):
     async with engine.begin() as c:
         await c.run_sync(Base.metadata.create_all)
+    from services import migraciones
+    await migraciones.aplicar(engine)
     await _inicial()
     cache.precalentar(_calentar)
     yield

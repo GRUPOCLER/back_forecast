@@ -124,11 +124,50 @@ def wape(real, pred):
     return float(np.abs(real - pred).sum() / s) if s > 0 else float(np.abs(real - pred).sum() > 0)
 
 
+SENCILLEZ = {"promedio_movil": 0, "suavizado": 1, "intermitente": 1, "repetir_anio": 2, "tendencia": 3, "estacional": 4}
+HORIZONTE_PRUEBA = 3      # se evalua que tan bien pronostica los siguientes 3 meses
+CORTES = 4                # en hasta 4 momentos distintos del pasado
+TOLERANCIA = 0.05         # si un metodo mas sencillo falla a lo mas 5 % mas que el mejor, se prefiere el sencillo
+
+
+def validar(y, mes0, metodos):
+    """Validacion con varios cortes (rolling origin): se 'regresa en el tiempo' a varios meses, se pronostica
+    lo que seguia y se compara contra lo que realmente paso. Devuelve {metodo: (wape, errores, reales)}."""
+    n = len(y)
+    hv = HORIZONTE_PRUEBA
+    cortes = [n - hv * k for k in range(1, CORTES + 1) if n - hv * k >= max(6, hv * 2)]
+    if not cortes:
+        cortes = [max(3, n - max(2, n // 4))]
+    out = {}
+    for nombre, f in metodos.items():
+        errores, reales = [], []
+        try:
+            for c in cortes:
+                h = min(hv, n - c)
+                pred = np.maximum(f(y[:c], h, mes0), 0)
+                errores.extend((y[c:c + h] - pred).tolist())
+                reales.extend(y[c:c + h].tolist())
+        except Exception:
+            continue
+        r = np.asarray(reales)
+        e = np.asarray(errores)
+        w = float(np.abs(e).sum() / r.sum()) if r.sum() > 0 else float(np.abs(e).sum() > 0)
+        out[nombre] = (w, e, r)
+    return out
+
+
+def _elegir(res):
+    mejor = min(v[0] for v in res.values())
+    aceptables = [k for k, v in res.items() if v[0] <= mejor * (1 + TOLERANCIA) + 0.01]
+    return min(aceptables, key=lambda k: (SENCILLEZ.get(k, 9), res[k][0]))
+
+
 def pronosticar(y, mes0: int, h: int = 12) -> dict:
     """y: demanda mensual (lista, del mas antiguo al mas reciente). mes0: mes calendario (0=enero) del primer dato.
-    Devuelve {'metodo', 'p10','p50','p90' (listas de h), 'error_prueba', 'xyz', 'nota'}."""
+    Devuelve {'metodo', 'p10','p50','p90' (listas de h), 'error_prueba', 'xyz', 'nota', 'cortes'}.
+    - El metodo se elige con validacion en varios cortes y, en empate tecnico, gana el mas sencillo.
+    - El rango p10-p90 sale de los errores reales observados en esa validacion (no de una formula teorica)."""
     y = np.asarray([max(0.0, float(v)) for v in y], dtype=float)
-    # se quitan los ceros iniciales (producto que aun no existia)
     inicio = int(np.argmax(y > 0)) if (y > 0).any() else len(y)
     mes0 = (mes0 + inicio) % 12
     y = y[inicio:]
@@ -139,23 +178,25 @@ def pronosticar(y, mes0: int, h: int = 12) -> dict:
         m = float(np.mean(y))
         return {"metodo": "historia_corta", "p10": [0.0] * h, "p50": [m] * h, "p90": [m * 2] * h, "error_prueba": None, "xyz": xyz,
                 "nota": "Menos de 4 meses de historia: se usa el promedio. Revisar con el canal."}
-    prueba = max(2, min(6, len(y) // 4))
-    entrena, real = y[:-prueba], y[-prueba:]
-    resultados = {}
-    for nombre, f in candidatos(entrena, mes0).items():
-        try:
-            resultados[nombre] = (wape(real, f(entrena, prueba, mes0)), f)
-        except Exception:
-            continue
-    nombre = min(resultados, key=lambda k: resultados[k][0])
-    err, f = resultados[nombre]
-    # sigma a partir de los errores de la prueba del metodo ganador
-    resid = real - f(entrena, prueba, mes0)
+    res = validar(y, mes0, candidatos(y, mes0))
+    nombre = _elegir(res)
+    err, e, _ = res[nombre]
+    f = candidatos(y, mes0)[nombre]
     p50 = np.maximum(f(y, h, mes0), 0)
-    sigma = float(np.sqrt(np.mean(resid ** 2))) if len(resid) else 0.0
-    ancho = np.array([Z90 * sigma * math.sqrt(1 + 0.1 * k) for k in range(h)])
-    return {"metodo": nombre, "p10": [round(float(v), 2) for v in np.maximum(p50 - ancho, 0)], "p50": [round(float(v), 2) for v in p50],
-            "p90": [round(float(v), 2) for v in p50 + ancho], "error_prueba": round(err, 4), "xyz": xyz, "nota": ""}
+    # rango a partir de los errores observados; con pocos errores se usa una aproximacion normal
+    if len(e) >= 8:
+        bajo, alto = float(np.quantile(e, 0.1)), float(np.quantile(e, 0.9))
+    else:
+        sigma = float(np.sqrt(np.mean(e ** 2))) if len(e) else float(np.std(y))
+        bajo, alto = -Z90 * sigma, Z90 * sigma
+    bajo, alto = min(bajo, 0.0), max(alto, 0.0)
+    # la incertidumbre crece con la distancia: el mes 1 usa el error tal cual; el mes 12 ~1.7 veces
+    escala = np.array([math.sqrt(1 + (k) / 4) / math.sqrt(1 + (HORIZONTE_PRUEBA - 1) / 8) for k in range(h)])
+    p10 = np.maximum(p50 + bajo * escala, 0)
+    p90 = p50 + alto * escala
+    return {"metodo": nombre, "p10": [round(float(v), 2) for v in p10], "p50": [round(float(v), 2) for v in p50],
+            "p90": [round(float(v), 2) for v in p90], "error_prueba": round(err, 4), "xyz": xyz, "nota": "",
+            "cortes": len(e)}
 
 
 def clasificar_abc(montos: dict) -> dict:

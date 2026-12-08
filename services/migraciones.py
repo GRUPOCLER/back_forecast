@@ -1,0 +1,16 @@
+"""Migraciones ligeras e idempotentes: agregan columnas nuevas a tablas que ya existen en produccion
+(create_all crea tablas nuevas pero no modifica las existentes). Cada entrada se aplica solo si falta la columna."""
+from sqlalchemy import inspect, text
+
+COLUMNAS = [
+    ("forecast_corridas", "oficial", "BOOLEAN DEFAULT FALSE"),
+]
+
+
+async def aplicar(engine):
+    async with engine.begin() as c:
+        existentes = await c.run_sync(lambda s: {t: {col["name"] for col in inspect(s).get_columns(t)} for t in inspect(s).get_table_names()})
+        for tabla, col, ddl in COLUMNAS:
+            if tabla in existentes and col not in existentes[tabla]:
+                await c.execute(text(f"ALTER TABLE {tabla} ADD COLUMN {col} {ddl}"))
+                print(f"[migracion] {tabla}.{col} agregada", flush=True)

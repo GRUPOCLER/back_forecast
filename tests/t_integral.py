@@ -166,6 +166,14 @@ async def main():
             # ---- forecast ----
             r = await c.post("/api/forecast/correr", headers=H)
             ok(r.status_code == 200 and r.json()["series"] >= 3, f"forecast corre {r.text[:200]}")
+            ok(r.json()["oficial"] is True, "la primera corrida del mes queda como oficial")
+            r2 = await c.post("/api/forecast/correr", headers=H)
+            ok(r2.json()["oficial"] is False, "recalcular no cambia el oficial")
+            cor = (await c.get("/api/forecast/corridas", headers=H)).json()
+            ok(sum(1 for x in cor if x["oficial"]) == 1, "un solo forecast oficial por mes")
+            await c.post(f"/api/forecast/corridas/{r2.json()['corrida']}/oficial", headers=H)
+            cor = (await c.get("/api/forecast/corridas", headers=H)).json()
+            ok([x["id"] for x in cor if x["oficial"]] == [r2.json()["corrida"]], "Planeacion puede cambiar el oficial")
             p = (await c.get("/api/forecast/plan?sku=SEM-100", headers=H)).json()
             ok(len(p["filas"]) == 12, "12 meses de plan")
             ok(max(x["p50"] for x in p["filas"]) < 200, "la atipica topada no infla el forecast")
@@ -182,6 +190,7 @@ async def main():
             ok(req["linea_urgente"] == 0, "la OC en camino cubre el faltante de SS")
             ok(abs(req["total"] - max(0, req["demanda_cobertura"] + 10 - 5 - 20)) < 0.01, "total = demanda + SS - disponible - en camino")
             ok(req["semaforo"] == "en_seguridad", "semaforo en seguridad")
+            ok(req["ss_sugerido"] > 0 and req["ss_evaluacion"] in ("bajo", "adecuado", "alto") and req["nivel_servicio"] in (0.97, 0.95, 0.9), f"stock de seguridad sugerido {req['ss_sugerido']} ({req['ss_evaluacion']})")
             r1 = (await c.get("/api/forecast/compras?sku=R1-777", headers=H)).json()["filas"][0]
             ok(r1["linea_urgente"] == 3, "R1: SS 5 con 2 disponibles -> 3 urgentes")
             sim = (await c.get("/api/forecast/compras?sku=REF-200&factor=2", headers=H)).json()["filas"][0]
@@ -248,12 +257,14 @@ async def main():
                 ok(x.status_code == 200 and x.json().get("lecturas"), f"reporte {r} con lecturas {x.text[:160]}")
             pr = (await c.get("/api/reportes/precision", headers=H)).json()
             ok(pr["meses"] and pr["meses"][-1]["periodo"] == ULT, "precision real del ultimo mes cerrado")
+            ok(pr["meses"][-1]["cobertura"] is not None, "cobertura del rango medida")
             rs = (await c.get("/api/reportes/resumen", headers=H)).json()
             ok(len(rs["plan"]) == 12 and len(rs["historia"]) == 24 and "Mayoreo" in rs["canales"], "resumen con historia, plan y canales")
             ax = (await c.get("/api/reportes/abc-xyz", headers=H)).json()
             ok(len(ax["celdas"]) == 9 and sum(c_["skus"] for c_ in ax["celdas"]) >= 3, "matriz ABC-XYZ de 9 celdas")
             inv = (await c.get("/api/reportes/inventario", headers=H)).json()
             ok(sum(c_["skus"] for c_ in inv["cubetas"]) >= 3, "cubetas de cobertura")
+            ok(sum(inv["ss_evaluacion"].values()) >= 3, "evaluacion del stock de seguridad en el reporte de inventario")
 
             # ---- matriz margen-rotacion ----
             from models import Producto
@@ -269,6 +280,9 @@ async def main():
             ok(cu.get("REF-200") == "volumen" or cu.get("REF-200") == "revisar", "REF-200 (10 % margen) queda en margen bajo")
             ok(cu.get("REF-300") == "joya", "REF-300 (poca venta, 70 % margen) es joya")
             ok(len(mg["cuadrantes"]) == 4 and mg["lecturas"], "reporte margen con 4 cuadrantes y lecturas")
+            ok(mg["categorias"] and all("categoria" in x for x in mg["skus"]), "margen trae categorias para filtrar")
+            mgc = (await c.get("/api/reportes/margen?canal=Raiker tiendas", headers=H)).json()
+            ok(mgc["canal"] == "Raiker tiendas" and all(x["sku"] != "SEM-100" for x in mgc["skus"]), "margen filtrado por canal")
             ok(any("estrella" in l for l in mg["lecturas"]), "lectura menciona estrellas en riesgo o no")
             cmp_ = (await c.get("/api/forecast/compras?solo_estrellas=true", headers=H)).json()["filas"]
             ok([f_["sku"] for f_ in cmp_] == ["SEM-100"], "filtro solo estrellas en compras")
