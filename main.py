@@ -6,7 +6,7 @@ from sqlalchemy import select
 from database import Base, engine, AsyncSessionLocal
 from models import Usuario, Canal
 from auth import hashear
-from routers import auth as r_auth, admin, cargas, forecast, ajustes, eventos, perdidas, tablero, ia
+from routers import auth as r_auth, admin, cargas, forecast, ajustes, eventos, perdidas, tablero, ia, reportes
 
 VERSION = "0.1.0"
 CANALES_INICIALES = ["Mayoreo", "Telemarketing", "E-commerce", "EFCO", "Surtidora del Pastelero", "Energía y Potencia",
@@ -56,6 +56,7 @@ app.include_router(eventos.router, prefix="/api/eventos", tags=["eventos"])
 app.include_router(perdidas.router, prefix="/api/perdidas", tags=["perdidas"])
 app.include_router(tablero.router, prefix="/api/tablero", tags=["tablero"])
 app.include_router(ia.router, prefix="/api/ia", tags=["ia"])
+app.include_router(reportes.router, prefix="/api/reportes", tags=["reportes"])
 
 
 @app.get("/")

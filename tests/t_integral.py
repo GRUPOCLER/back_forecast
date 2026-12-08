@@ -226,6 +226,27 @@ async def main():
             ok((await c.get("/api/cargas/plantilla", headers=H)).status_code == 200, "plantilla de carga semanal")
             ok((await c.get("/api/perdidas/semanas", headers=H)).status_code == 200, "estado de semanas de ventas perdidas")
 
+            # ---- reporteria ----
+            # se simula una corrida del mes anterior para medir precision real
+            from database import AsyncSessionLocal
+            from models import ForecastCorrida, ForecastValor
+            async with AsyncSessionLocal() as db:
+                vieja = ForecastCorrida(usuario="prueba", ultimo_mes_cerrado=sumar_meses(ULT, -1), horizonte=12, series=1, vigente=False)
+                db.add(vieja); await db.flush()
+                db.add(ForecastValor(corrida_id=vieja.id, sku="REF-200", canal="Mayoreo", periodo=ULT, p10=3, p50=6, p90=9, metodo="suavizado"))
+                await db.commit()
+            for r in ("resumen", "precision", "inventario", "perdidas", "abc-xyz"):
+                x = await c.get(f"/api/reportes/{r}", headers=H)
+                ok(x.status_code == 200 and x.json().get("lecturas"), f"reporte {r} con lecturas {x.text[:160]}")
+            pr = (await c.get("/api/reportes/precision", headers=H)).json()
+            ok(pr["meses"] and pr["meses"][-1]["periodo"] == ULT, "precision real del ultimo mes cerrado")
+            rs = (await c.get("/api/reportes/resumen", headers=H)).json()
+            ok(len(rs["plan"]) == 12 and len(rs["historia"]) == 24 and "Mayoreo" in rs["canales"], "resumen con historia, plan y canales")
+            ax = (await c.get("/api/reportes/abc-xyz", headers=H)).json()
+            ok(len(ax["celdas"]) == 9 and sum(c_["skus"] for c_ in ax["celdas"]) >= 3, "matriz ABC-XYZ de 9 celdas")
+            inv = (await c.get("/api/reportes/inventario", headers=H)).json()
+            ok(sum(c_["skus"] for c_ in inv["cubetas"]) >= 3, "cubetas de cobertura")
+
 asyncio.run(main())
 print("FALLAS:", fallas or "ninguna")
 sys.exit(1 if fallas else 0)
