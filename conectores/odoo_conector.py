@@ -56,8 +56,9 @@ async def productos_por_id(ids) -> dict:
     """id Odoo -> {sku, descripcion, categoria, costo, precio}. Productos sin codigo usan 'ID-<id>'."""
     out = {}
     for pid, r in (await _leer("product.product", ids, CAMPOS["product.product"])).items():
-        out[pid] = {"sku": norm(r.get("default_code")) or f"ID-{pid}", "descripcion": r.get("name") or "",
-                    "categoria": _m2o(r.get("categ_id"))[1], "costo": r.get("standard_price") or 0, "precio": r.get("lst_price") or 0}
+        # textos recortados al tamano de las columnas (hay descripciones y rutas de categoria muy largas)
+        out[pid] = {"sku": (norm(r.get("default_code")) or f"ID-{pid}")[:80], "descripcion": " ".join(str(r.get("name") or "").split())[:300],
+                    "categoria": str(_m2o(r.get("categ_id"))[1] or "")[:150], "costo": r.get("standard_price") or 0, "precio": r.get("lst_price") or 0}
     return out
 
 

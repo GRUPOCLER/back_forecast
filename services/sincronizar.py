@@ -44,6 +44,7 @@ async def _productos(db, prods: list):
         return
     existentes = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_([p["sku"] for p in prods])))).scalars()}
     for p in {x["sku"]: x for x in prods}.values():
+        p = {**p, "sku": str(p["sku"])[:80], "descripcion": str(p.get("descripcion") or "")[:300], "categoria": str(p.get("categoria") or "")[:150]}
         if p["sku"] in existentes:
             e = existentes[p["sku"]]
             e.descripcion, e.categoria, e.costo, e.precio = p["descripcion"], p["categoria"], p["costo"], p["precio"]
@@ -59,7 +60,7 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
     sin_homologar = set()
 
     def sku_de(s):
-        s = norm(s)
+        s = norm(s)[:80]
         if s in equiv:
             return equiv[s]
         if erp != "ODOO":

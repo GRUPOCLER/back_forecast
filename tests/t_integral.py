@@ -69,7 +69,7 @@ def handler(req):
     if metodo == "read":
         ids = p["args"][5][0]
         if modelo == "product.product":
-            res = [{"id": i, "default_code": PRODUCTOS.get(i, ""), "name": f"Producto {i}", "categ_id": [1, "Equipos"], "standard_price": 500, "lst_price": 1000} for i in ids]
+            res = [{"id": i, "default_code": PRODUCTOS.get(i, ""), "name": f"Producto {i} " + "DESCRIPCION MUY LARGA " * 30, "categ_id": [1, "Todos / Vendibles / " * 20 + "Equipos"], "standard_price": 500, "lst_price": 1000} for i in ids]
         elif modelo == "res.partner":
             res = [{"id": i, "category_id": [3]} for i in ids]
         elif modelo == "res.partner.category":
@@ -133,6 +133,7 @@ async def main():
             ok(s["sin_canal"] == 0, "todas las ventas con canal por equipo")
             ok(s["atipicas"]["nuevas"] >= 1, "detecta venta atipica de SEM-100")
             ok(not escrituras, "nunca se escribio en Odoo")
+            ok(len((await c.get("/api/admin/productos?q=SEM", headers=H)).json()[0]["descripcion"]) <= 300, "descripcion larga recortada a 300")
 
             # ---- archivo semanal R1 ----
             libro = excel({"VENTAS": (["FECHA", "SKU", "CANAL", "ALMACEN", "CLIENTE", "DOCUMENTO", "CANTIDAD", "MONTO"],
