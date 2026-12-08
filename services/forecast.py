@@ -1,0 +1,233 @@
+"""Forecast, plan de demanda, requerimiento de compra y deteccion de ventas atipicas (sobre la base de datos)."""
+import json, os
+from collections import defaultdict
+from datetime import timedelta
+from sqlalchemy import select, func, update, and_
+from sqlalchemy.ext.asyncio import AsyncSession
+from models import (Venta, VentaPerdida, Atipica, ForecastCorrida, ForecastValor, Ajuste, StockFoto, StockSeguridad,
+                    OcAbierta, Producto, Evento)
+from services import motor
+from services.util import ultimo_mes_cerrado, sumar_meses, rango_periodos, hoy
+
+MESES_HISTORIA = int(os.getenv("MESES_HISTORIA", "36"))
+HORIZONTE = int(os.getenv("HORIZONTE_MESES", "12"))
+LEAD_TIME_MESES = float(os.getenv("LEAD_TIME_MESES", "4"))
+COBERTURA_MESES = int(os.getenv("COBERTURA_MESES", "4"))       # cuantos meses de plan cubre una compra (cuatrimestre)
+ATIPICA_K = float(os.getenv("ATIPICA_K", "3"))
+ATIPICA_MONTO_MIN = float(os.getenv("ATIPICA_MONTO_MIN", "20000"))
+
+
+async def historia(db: AsyncSession, hasta: str = None, meses: int = MESES_HISTORIA, sku: str = None, canal: str = None, con_perdidas: bool = True, con_topes: bool = True) -> tuple:
+    """Demanda mensual por (sku, canal): ventas (con atipicas topadas) + ventas perdidas. Devuelve (periodos, {clave: [valores]}, montos12)."""
+    hasta = hasta or ultimo_mes_cerrado()
+    desde = sumar_meses(hasta, -(meses - 1))
+    periodos = rango_periodos(desde, hasta)
+    pos = {p: i for i, p in enumerate(periodos)}
+    q = select(Venta.sku, Venta.canal, Venta.periodo, func.sum(Venta.cantidad), func.sum(Venta.monto)).where(
+        and_(Venta.periodo >= desde, Venta.periodo <= hasta))
+    if sku:
+        q = q.where(Venta.sku == sku)
+    if canal:
+        q = q.where(Venta.canal == canal)
+    series = defaultdict(lambda: [0.0] * len(periodos))
+    montos = defaultdict(float)
+    doce = sumar_meses(hasta, -11)
+    for s, c, p, cant, monto in (await db.execute(q.group_by(Venta.sku, Venta.canal, Venta.periodo))).all():
+        series[(s, c)][pos[p]] += float(cant or 0)
+        if p >= doce:
+            montos[s] += float(monto or 0)
+    qp = select(VentaPerdida.sku, VentaPerdida.canal, VentaPerdida.periodo, func.sum(VentaPerdida.cantidad)).where(
+        and_(VentaPerdida.tipo == "perdida", VentaPerdida.periodo >= desde, VentaPerdida.periodo <= hasta))
+    if sku:
+        qp = qp.where(VentaPerdida.sku == sku)
+    if canal:
+        qp = qp.where(VentaPerdida.canal == canal)
+    for s, c, p, cant in (await db.execute(qp.group_by(VentaPerdida.sku, VentaPerdida.canal, VentaPerdida.periodo))).all() if con_perdidas else []:
+        series[(s, c)][pos[p]] += float(cant or 0)
+    # atipicas revisadas con efecto "topar": el mes se reemplaza por lo esperado
+    topes = (await db.execute(select(Atipica).where(and_(Atipica.efecto == "topar", Atipica.periodo >= desde, Atipica.periodo <= hasta)))).scalars() if con_topes else []
+    for a in topes:
+        if (a.sku, a.canal) in series and a.esperado is not None:
+            series[(a.sku, a.canal)][pos[a.periodo]] = float(a.esperado)
+    return periodos, dict(series), dict(montos)
+
+
+async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
+    hasta = ultimo_mes_cerrado()
+    periodos, series, montos = await historia(db, hasta)
+    abc = motor.clasificar_abc(montos)
+    mes0 = int(periodos[0][5:7]) - 1
+    futuros = [sumar_meses(hasta, k) for k in range(1, h + 1)]
+    corrida = ForecastCorrida(usuario=usuario, ultimo_mes_cerrado=hasta, horizonte=h, series=0, vigente=False)
+    db.add(corrida)
+    await db.flush()
+    filas, metodos, n = [], defaultdict(int), 0
+    for (sku, canal), y in series.items():
+        if sum(y[-24:]) <= 0:
+            continue
+        r = motor.pronosticar(y, mes0, h)
+        metodos[r["metodo"]] += 1
+        n += 1
+        for i, p in enumerate(futuros):
+            filas.append({"corrida_id": corrida.id, "sku": sku, "canal": canal, "periodo": p, "p10": r["p10"][i], "p50": r["p50"][i],
+                          "p90": r["p90"][i], "metodo": r["metodo"], "error_prueba": r["error_prueba"], "clase_abc": abc.get(sku, "C"),
+                          "clase_xyz": r["xyz"]})
+    from sqlalchemy import insert
+    for i in range(0, len(filas), 5000):
+        await db.execute(insert(ForecastValor), filas[i:i + 5000])
+    await db.execute(update(ForecastCorrida).where(ForecastCorrida.id != corrida.id).values(vigente=False))
+    corrida.vigente, corrida.series = True, n
+    corrida.resumen = json.dumps({"metodos": metodos, "desde": futuros[0], "hasta": futuros[-1]}, ensure_ascii=False)
+    await db.commit()
+    return {"corrida": corrida.id, "series": n, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
+
+
+async def corrida_vigente(db):
+    return (await db.execute(select(ForecastCorrida).where(ForecastCorrida.vigente == True).order_by(ForecastCorrida.id.desc()).limit(1))).scalar_one_or_none()  # noqa: E712
+
+
+async def plan(db: AsyncSession, sku: str = None, canal: str = None, canales: set = None, desde: str = None, hasta: str = None, texto: str = None, limite: int = 5000) -> dict:
+    """Plan de demanda = forecast p50, sustituido por el ultimo ajuste aprobado del mismo sku/canal/periodo."""
+    c = await corrida_vigente(db)
+    if not c:
+        return {"corrida": None, "filas": []}
+    q = select(ForecastValor).where(ForecastValor.corrida_id == c.id)
+    if sku:
+        q = q.where(ForecastValor.sku == sku)
+    if canal:
+        q = q.where(ForecastValor.canal == canal)
+    if canales is not None:
+        q = q.where(ForecastValor.canal.in_(list(canales)))
+    if desde:
+        q = q.where(ForecastValor.periodo >= desde)
+    if hasta:
+        q = q.where(ForecastValor.periodo <= hasta)
+    if texto:
+        q = q.where(ForecastValor.sku.ilike(f"%{texto.strip()}%"))
+    valores = list((await db.execute(q.order_by(ForecastValor.sku, ForecastValor.canal, ForecastValor.periodo).limit(limite))).scalars())
+    claves = {(v.sku, v.canal) for v in valores}
+    ap_, bo_ = {}, {}
+    if claves:
+        qa = select(Ajuste).where(Ajuste.estado.in_(["aprobado", "borrador"]), Ajuste.sku.in_(list({k[0] for k in claves})))
+        for a in (await db.execute(qa.order_by(Ajuste.id))).scalars():
+            (ap_ if a.estado == "aprobado" else bo_)[(a.sku, a.canal, a.periodo)] = a   # el mas reciente gana
+    filas = []
+    for v in valores:
+        ap = ap_.get((v.sku, v.canal, v.periodo))
+        bo = bo_.get((v.sku, v.canal, v.periodo))
+        filas.append({"sku": v.sku, "canal": v.canal, "periodo": v.periodo, "p10": v.p10, "p50": v.p50, "p90": v.p90,
+                      "plan": ap.cantidad if ap else v.p50, "ajustado": bool(ap), "ajuste_pendiente": bo.cantidad if bo else None,
+                      "metodo": v.metodo, "error_prueba": v.error_prueba, "abc": v.clase_abc, "xyz": v.clase_xyz})
+    return {"corrida": {"id": c.id, "fecha": c.fecha.isoformat() if c.fecha else None, "ultimo_mes_cerrado": c.ultimo_mes_cerrado}, "filas": filas}
+
+
+async def _ultimo_stock(db) -> dict:
+    """Stock mas reciente por (erp, sku): suma de almacenes de la ultima foto de cada ERP."""
+    out, cortes = defaultdict(float), {}
+    for erp, fecha in (await db.execute(select(StockFoto.erp_origen, func.max(StockFoto.fecha)).group_by(StockFoto.erp_origen))).all():
+        cortes[erp] = fecha
+        for sku, cant, res in (await db.execute(select(StockFoto.sku, func.sum(StockFoto.cantidad), func.sum(StockFoto.reservado)).where(
+                and_(StockFoto.erp_origen == erp, StockFoto.fecha == fecha)).group_by(StockFoto.sku))).all():
+            out[sku] += float(cant or 0) - float(res or 0)
+    return dict(out), {k: v.isoformat() for k, v in cortes.items()}
+
+
+def semaforo(disponible, ss, punto_reorden):
+    if disponible <= 0:
+        return "sin_stock"
+    if ss > 0 and disponible <= ss:
+        return "en_seguridad"
+    if disponible <= punto_reorden:
+        return "reordenar"
+    return "ok"
+
+
+async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, canal_factor: str = None, solo_alertas: bool = False, texto: str = None) -> dict:
+    """Requerimiento de compra por SKU.
+    linea_demanda = max(0, demanda_cobertura - excedente)   donde excedente = max(0, disponible + en_camino - ss)
+    linea_urgente = max(0, ss - (disponible + en_camino))   reposicion del stock de seguridad
+    total = max(0, demanda_cobertura + ss - disponible - en_camino)
+    factor / canal_factor: simulacion (multiplica la demanda del plan, de un canal o de todos)."""
+    prox = sumar_meses(ultimo_mes_cerrado(), 1)
+    datos = await plan(db, sku=sku, desde=prox, texto=texto, limite=200000)
+    demanda = defaultdict(lambda: defaultdict(float))
+    for f in datos["filas"]:
+        mult = factor if (canal_factor in (None, "", f["canal"])) else 1.0
+        demanda[f["sku"]][f["periodo"]] += float(f["plan"] or 0) * mult
+    stock, cortes = await _ultimo_stock(db)
+    ss = defaultdict(float)
+    reglas_auto = defaultdict(int)
+    for r in (await db.execute(select(StockSeguridad))).scalars():
+        ss[r.sku] += float(r.minimo or 0)
+        if r.disparador == "auto":
+            reglas_auto[r.sku] += 1
+    camino, camino_pronto = defaultdict(float), defaultdict(float)
+    limite_pronto = hoy() + timedelta(days=45)
+    for o in (await db.execute(select(OcAbierta))).scalars():
+        camino[o.sku] += float(o.cantidad_pendiente or 0)
+        if o.fecha_esperada and o.fecha_esperada <= limite_pronto:
+            camino_pronto[o.sku] += float(o.cantidad_pendiente or 0)
+    skus = set(demanda) | set(ss) | ({sku} if sku else set())
+    if sku:
+        skus = {sku}
+    if texto:
+        skus = {s for s in skus if texto.strip().upper() in s.upper()}
+    prods = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_(list(skus))))).scalars()} if skus else {}
+    periodos = sorted({p for d in demanda.values() for p in d})
+    filas = []
+    for s in skus:
+        lt = (prods[s].lead_time_meses if s in prods and prods[s].lead_time_meses else LEAD_TIME_MESES)
+        meses_plan = [demanda[s].get(p, 0.0) for p in periodos]
+        prom = (sum(meses_plan[:12]) / max(1, len(meses_plan[:12]))) if meses_plan else 0.0
+        dem_lt = prom * lt
+        dem_cob = sum(meses_plan[:COBERTURA_MESES])
+        disp, ssv, cam = stock.get(s, 0.0), ss.get(s, 0.0), camino.get(s, 0.0)
+        excedente = max(0.0, disp + cam - ssv)
+        urgente = max(0.0, ssv - (disp + cam))
+        lin_dem = max(0.0, dem_cob - excedente)
+        pr = ssv + dem_lt
+        sem = semaforo(disp, ssv, pr)
+        if solo_alertas and sem == "ok" and urgente == 0:
+            continue
+        sugerencia = ""
+        if urgente > 0:
+            sugerencia = ("Hay OC en camino: revisar si se puede adelantar o hacer traspaso entre almacenes antes de comprar."
+                          if camino_pronto.get(s) else "Revisar traspaso entre almacenes; si no hay, compra urgente.")
+        p = prods.get(s)
+        filas.append({"sku": s, "descripcion": p.descripcion if p else "", "disponible": round(disp, 2), "stock_seguridad": round(ssv, 2),
+                      "en_camino": round(cam, 2), "en_camino_45_dias": round(camino_pronto.get(s, 0.0), 2),
+                      "demanda_mensual": round(prom, 2), "demanda_cobertura": round(dem_cob, 2), "punto_reorden": round(pr, 2),
+                      "linea_demanda": round(lin_dem, 2), "linea_urgente": round(urgente, 2), "total": round(lin_dem + urgente, 2),
+                      "monto_estimado": round((lin_dem + urgente) * (p.costo if p and p.costo else 0), 2),
+                      "semaforo": sem, "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
+    orden = {"sin_stock": 0, "en_seguridad": 1, "reordenar": 2, "ok": 3}
+    filas.sort(key=lambda f: (orden[f["semaforo"]], -f["total"]))
+    return {"cortes_stock": cortes, "cobertura_meses": COBERTURA_MESES, "factor": factor, "canal_factor": canal_factor or None, "filas": filas}
+
+
+async def detectar_atipicas(db: AsyncSession, periodo: str = None) -> dict:
+    """Revisa el mes indicado (por omision, el mes en curso y el ultimo cerrado) contra su historia por SKU x canal."""
+    objetivos = [periodo] if periodo else [ultimo_mes_cerrado(), sumar_meses(ultimo_mes_cerrado(), 1)]
+    nuevas = 0
+    for obj in objetivos:
+        periodos, series, _ = await historia(db, hasta=obj, meses=25, con_perdidas=False)
+        montos = {(s, c): float(m or 0) for s, c, m in (await db.execute(select(Venta.sku, Venta.canal, func.sum(Venta.monto)).where(
+            Venta.periodo == obj).group_by(Venta.sku, Venta.canal))).all()}
+        existentes = {(a.sku, a.canal) for a in (await db.execute(select(Atipica).where(Atipica.periodo == obj))).scalars()}
+        eventos = {(e.sku, e.canal) for e in (await db.execute(select(Evento))).scalars()}
+        for (sku, canal), y in series.items():
+            hist, valor = [v for v in y[:-1]], y[-1]
+            hist = hist[next((i for i, v in enumerate(hist) if v > 0), len(hist)):]
+            alto, bajo, esperado, umbral = motor.atipico(hist, valor, ATIPICA_K)
+            monto = montos.get((sku, canal), 0.0)
+            if not (alto or bajo) or (sku, canal) in existentes:
+                continue
+            if alto and monto < ATIPICA_MONTO_MIN:
+                continue
+            if bajo and obj > ultimo_mes_cerrado():
+                continue   # el mes en curso aun no termina: una caida todavia no es atipica
+            db.add(Atipica(sku=sku, canal=canal, periodo=obj, cantidad=valor, esperado=esperado, umbral=umbral, monto=monto,
+                           direccion="alta" if alto else "baja", notificada=(sku, canal) in eventos))
+            nuevas += 1
+    await db.commit()
+    return {"nuevas": nuevas, "periodos": objetivos}

@@ -1,0 +1,231 @@
+"""Prueba de punta a punta con SQLite, Odoo simulado y API de Claude simulada.
+Correr:  pip install -r requirements.txt -r requirements-dev.txt && python tests/t_integral.py"""
+import os, sys, json, asyncio, io
+from datetime import date
+BD = "/tmp/forecast_prueba.db"
+if os.path.exists(BD):
+    os.remove(BD)
+os.environ.update(DATABASE_URL=f"sqlite+aiosqlite:///{BD}", JWT_SECRET="x" * 32, ADMIN_USUARIOS="admin", ADMIN_PASSWORD_INICIAL="clave-segura-1",
+                  ODOO_URL="http://odoo.test", ODOO_DB="db", ODOO_LOGIN="u@x.com", ODOO_API_KEY="k", ANTHROPIC_API_KEY="sk-prueba",
+                  TAREAS_TOKEN="tok", ATIPICA_MONTO_MIN="100")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import httpx
+from services import odoo, ia, util
+from services.util import sumar_meses, periodo, excel
+
+fallas = []
+def ok(c, m):
+    print(("OK   " if c else "FALLA"), m)
+    if not c:
+        fallas.append(m)
+
+# ---------- Odoo simulado: 30 meses de pedidos para 3 SKU ----------
+HOY = util.hoy()
+ULT = util.ultimo_mes_cerrado()
+pedidos, lineas = [], []
+pid = lid = 0
+for k in range(30, -1, -1):
+    p = sumar_meses(periodo(HOY), -k)
+    mes = int(p[5:7])
+    for sku_id, base in ((1, 20), (2, 5), (3, 0)):
+        cant = base * (1.5 if mes in (3, 4, 5) else 1.0)       # estacional (siembra)
+        if sku_id == 3:
+            cant = 4 if k % 3 == 0 else 0                     # intermitente
+        if sku_id == 1 and p == ULT:
+            cant = 400                                        # venta atipica en el ultimo mes cerrado
+        if cant <= 0:
+            continue
+        pid += 1; lid += 1
+        pedidos.append({"id": pid, "date_order": f"{p}-10 10:00:00", "state": "sale", "team_id": [7, "Mayoreo Equipos"],
+                        "partner_id": [100 + sku_id, f"Cliente {sku_id}"], "warehouse_id": [1, "Paso del Toro"], "name": f"S{pid:05d}"})
+        lineas.append({"id": lid, "order_id": [pid, f"S{pid:05d}"], "product_id": [sku_id, "x"], "product_uom_qty": cant,
+                       "price_subtotal": cant * 1000, "display_type": False})
+PRODUCTOS = {1: "SEM-100", 2: "REF-200", 3: "REF-300", 9: "ANTICIPO"}
+escrituras = []
+
+def handler(req):
+    p = json.loads(req.content)["params"]
+    if p["service"] == "common":
+        return httpx.Response(200, json={"result": {"server_version": "19.0"} if p["method"] == "version" else 7})
+    modelo, metodo = p["args"][3], p["args"][4]
+    if metodo not in odoo.LECTURA:
+        escrituras.append(metodo)
+    kw = p["args"][6] if len(p["args"]) > 6 else {}
+    if kw.get("offset"):
+        return httpx.Response(200, json={"result": []})
+    if metodo == "fields_get":
+        from conectores.odoo_conector import CAMPOS
+        return httpx.Response(200, json={"result": {c: {} for c in CAMPOS.get(modelo, [])}})
+    datos = {
+        "sale.order": pedidos, "sale.order.line": lineas,
+        "stock.quant": [{"id": 1, "product_id": [1, "x"], "location_id": [5, "PT/Stock"], "quantity": 8, "reserved_quantity": 3},
+                        {"id": 2, "product_id": [2, "x"], "location_id": [5, "PT/Stock"], "quantity": 100, "reserved_quantity": 0}],
+        "purchase.order.line": [{"id": 1, "order_id": [1, "P0001"], "product_id": [1, "x"], "product_qty": 30, "qty_received": 10,
+                                 "date_planned": "2027-03-01 00:00:00", "partner_id": [9, "Proveedor Corea"], "display_type": False}],
+        "stock.warehouse.orderpoint": [{"id": 1, "product_id": [1, "x"], "warehouse_id": [1, "Paso del Toro"], "product_min_qty": 10,
+                                        "product_max_qty": 60, "trigger": "manual"}],
+        "crm.team": [{"id": 7, "name": "Mayoreo Equipos"}], "res.partner.category": [{"id": 3, "name": "ZONA NORTE"}],
+    }
+    if metodo == "read":
+        ids = p["args"][5][0]
+        if modelo == "product.product":
+            res = [{"id": i, "default_code": PRODUCTOS.get(i, ""), "name": f"Producto {i}", "categ_id": [1, "Equipos"], "standard_price": 500, "lst_price": 1000} for i in ids]
+        elif modelo == "res.partner":
+            res = [{"id": i, "category_id": [3]} for i in ids]
+        elif modelo == "res.partner.category":
+            res = [{"id": i, "name": "ZONA NORTE"} for i in ids]
+        elif modelo == "stock.location":
+            res = [{"id": i, "warehouse_id": [1, "Paso del Toro"], "usage": "internal"} for i in ids]
+        else:
+            res = []
+        return httpx.Response(200, json={"result": res})
+    if modelo == "sale.order":
+        dom = p["args"][5][0]
+        desde = next(d[2] for d in dom if d[0] == "date_order")
+        return httpx.Response(200, json={"result": [x for x in pedidos if x["date_order"][:10] >= desde]})
+    if modelo == "sale.order.line":
+        ids = set(p["args"][5][0][0][2])
+        return httpx.Response(200, json={"result": [l for l in lineas if l["order_id"][0] in ids]})
+    return httpx.Response(200, json={"result": datos.get(modelo, [])})
+
+odoo._TRANSPORT = httpx.MockTransport(handler)
+
+# ---------- Claude simulado: pide una herramienta y luego responde ----------
+llamadas_ia = []
+def handler_ia(req):
+    cuerpo = json.loads(req.content)
+    llamadas_ia.append(cuerpo)
+    ultimo = cuerpo["messages"][-1]
+    if isinstance(ultimo["content"], str):
+        if "minuta" in ultimo["content"]:
+            uso = {"type": "tool_use", "id": "t2", "name": "proponer_ajuste",
+                   "input": {"sku": "REF-200", "canal": "Mayoreo", "periodo": sumar_meses(ULT, 2), "cantidad": 12, "motivo": "Acuerdo en reunión con Mayoreo: promoción", "referencia": "Minuta 01"}}
+        else:
+            uso = {"type": "tool_use", "id": "t1", "name": "consultar_stock_compra", "input": {"sku": "SEM-100"}}
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "Consulto."}, uso], "stop_reason": "tool_use", "usage": {"input_tokens": 3000, "output_tokens": 100}})
+    resultado = json.loads(ultimo["content"][0]["content"])
+    return httpx.Response(200, json={"content": [{"type": "text", "text": "Respuesta: " + json.dumps(resultado)[:80]}], "stop_reason": "end_turn",
+                                     "usage": {"input_tokens": 5000, "output_tokens": 300}})
+
+ia._TRANSPORT = httpx.MockTransport(handler_ia)
+
+from main import app
+
+
+async def main():
+    async with app.router.lifespan_context(app):
+        tr = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=tr, base_url="http://t") as c:
+            r = await c.post("/api/auth/login", json={"usuario": "admin", "password": "clave-segura-1"})
+            ok(r.status_code == 200, "login admin")
+            H = {"Authorization": "Bearer " + r.json()["token"]}
+            r = await c.get("/api/admin/canales", headers=H)
+            ok(len(r.json()) == 9, "canales iniciales de la minuta")
+            r = await c.post("/api/admin/mapeo", headers=H, json={"tipo": "equipo", "valor": "Mayoreo Equipos", "canal": "Mayoreo"})
+            ok(r.status_code == 200, "mapeo equipo -> canal")
+            r = await c.get("/api/admin/odoo/diagnostico", headers=H)
+            ok(all(v["ok"] for v in r.json().values()), "diagnostico de campos Odoo")
+
+            r = await c.post("/api/cargas/odoo?meses=36", headers=H)
+            ok(r.status_code == 200, f"sincronizar Odoo {r.text[:200]}")
+            s = r.json()
+            ok(s["ventas"] > 50 and s["stock"] == 2 and s["oc"] == 1 and s["seguridad"] == 1, "sincronizacion trae ventas, stock, OC y seguridad")
+            ok(s["sin_canal"] == 0, "todas las ventas con canal por equipo")
+            ok(s["atipicas"]["nuevas"] >= 1, "detecta venta atipica de SEM-100")
+            ok(not escrituras, "nunca se escribio en Odoo")
+
+            # ---- archivo semanal R1 ----
+            libro = excel({"VENTAS": (["FECHA", "SKU", "CANAL", "ALMACEN", "CLIENTE", "DOCUMENTO", "CANTIDAD", "MONTO"],
+                                      [[f"{ULT}-05", "R1-777", "", "TIENDA 01", "Mostrador", "T-1", 3, 4500]]),
+                           "STOCK": (["SKU", "ALMACEN", "CANTIDAD"], [["R1-777", "TIENDA 01", 2]]),
+                           "SEGURIDAD": (["SKU", "ALMACEN", "MINIMO", "MAXIMO"], [["R1-777", "TIENDA 01", 5, 10]])})
+            r = await c.post("/api/cargas/archivo", headers=H, data={"erp": "R1", "corte": HOY.isoformat(), "canal_defecto": "Raiker tiendas"},
+                             files={"archivo": ("r1.xlsx", libro)})
+            ok(r.status_code == 200 and r.json()["sin_homologar_total"] == 1, f"carga R1 con SKU sin homologar reportado {r.text[:200]}")
+            malo = excel({"VENTAS": (["FECHA", "SKU", "CANAL", "CANTIDAD"], [["no-fecha", "X", "Mayoreo", "abc"], [f"{ULT}-05", "Y", "Canal Fantasma", 1]])})
+            r = await c.post("/api/cargas/archivo", headers=H, data={"erp": "SAP", "corte": HOY.isoformat()}, files={"archivo": ("s.xlsx", malo)})
+            ok(r.status_code == 400 and "errores" in r.json()["detail"], "archivo con errores se rechaza completo")
+            r = await c.get("/api/cargas/frescura", headers=H)
+            f = {x["erp"]: x for x in r.json()}
+            ok(not f["ODOO"]["vencida"] and not f["R1"]["vencida"] and f["SAP"]["vencida"], "frescura: SAP vencida, Odoo y R1 al dia")
+
+            # ---- revisar atipica: evento unico -> se topa en la historia ----
+            at = (await c.get("/api/eventos/atipicas", headers=H)).json()
+            a = next(x for x in at if x["sku"] == "SEM-100")
+            ok(a["notificada"] is False, "atipica sin aviso previo queda como no notificada")
+            r = await c.post(f"/api/eventos/atipicas/{a['id']}/revisar", headers=H, json={"clasificacion": "evento_unico", "nota": "Licitación única de gobierno"})
+            ok(r.json()["efecto"] == "topar", "evento unico se topa")
+
+            # ---- venta perdida ----
+            r = await c.post("/api/perdidas", headers=H, json={"fecha": f"{ULT}-15", "canal": "Mayoreo", "sku": "REF-200", "cantidad": 7, "tipo": "perdida", "motivo": "sin_stock"})
+            ok(r.status_code == 200, "captura venta perdida")
+            r = await c.post("/api/perdidas", headers=H, json={"fecha": f"{ULT}-15", "canal": "Inventado", "sku": "REF-200", "cantidad": 7, "tipo": "perdida", "motivo": "sin_stock"})
+            ok(r.status_code == 400, "venta perdida con canal inexistente se rechaza")
+
+            # ---- forecast ----
+            r = await c.post("/api/forecast/correr", headers=H)
+            ok(r.status_code == 200 and r.json()["series"] >= 3, f"forecast corre {r.text[:200]}")
+            p = (await c.get("/api/forecast/plan?sku=SEM-100", headers=H)).json()
+            ok(len(p["filas"]) == 12, "12 meses de plan")
+            ok(max(x["p50"] for x in p["filas"]) < 200, "la atipica topada no infla el forecast")
+            ok(all(x["p10"] <= x["p50"] <= x["p90"] for x in p["filas"]), "rangos p10 <= p50 <= p90")
+            serie = (await c.get("/api/forecast/serie?sku=REF-200&canal=Mayoreo", headers=H)).json()
+            ok(serie["historia"][-1]["demanda"] >= 7, "la venta perdida se suma a la demanda")
+            p3 = (await c.get("/api/forecast/plan?sku=REF-300", headers=H)).json()
+            ok(p3["filas"] and p3["filas"][0]["metodo"] in ("intermitente", "promedio_movil", "suavizado", "tendencia", "estacional", "repetir_anio"), "SKU intermitente pronosticado")
+
+            # ---- requerimiento de compra (ejemplo del usuario) ----
+            req = (await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]
+            # disponible = 8 - 3 reservado = 5; SS = 10; en camino = 20
+            ok(req["disponible"] == 5 and req["stock_seguridad"] == 10 and req["en_camino"] == 20, "stock, SS y OC del SKU")
+            ok(req["linea_urgente"] == 0, "la OC en camino cubre el faltante de SS")
+            ok(abs(req["total"] - max(0, req["demanda_cobertura"] + 10 - 5 - 20)) < 0.01, "total = demanda + SS - disponible - en camino")
+            ok(req["semaforo"] == "en_seguridad", "semaforo en seguridad")
+            r1 = (await c.get("/api/forecast/compras?sku=R1-777", headers=H)).json()["filas"][0]
+            ok(r1["linea_urgente"] == 3, "R1: SS 5 con 2 disponibles -> 3 urgentes")
+            sim = (await c.get("/api/forecast/compras?sku=REF-200&factor=2", headers=H)).json()["filas"][0]
+            base = (await c.get("/api/forecast/compras?sku=REF-200", headers=H)).json()["filas"][0]
+            ok(sim["demanda_cobertura"] > base["demanda_cobertura"] * 1.9, "simulacion duplica la demanda")
+
+            # ---- permisos por canal ----
+            await c.post("/api/auth/usuarios", headers=H, json={"usuario": "gerente1", "password": "clave-gerente", "rol": "gerente", "canales": ["E-commerce"]})
+            g = await c.post("/api/auth/login", json={"usuario": "gerente1", "password": "clave-gerente"})
+            G = {"Authorization": "Bearer " + g.json()["token"]}
+            pg = (await c.get("/api/forecast/plan?sku=SEM-100", headers=G)).json()
+            ok(pg["filas"] == [], "gerente de E-commerce no ve Mayoreo")
+            r = await c.post("/api/ajustes", headers=G, json={"sku": "SEM-100", "canal": "Mayoreo", "periodo": sumar_meses(ULT, 1), "cantidad": 1, "motivo": "prueba de permisos"})
+            ok(r.status_code == 403, "gerente no ajusta otro canal")
+
+            # ---- ajuste humano: propuesta y aprobacion ----
+            per = sumar_meses(ULT, 1)
+            r = await c.post("/api/ajustes", headers=H, json={"sku": "SEM-100", "canal": "Mayoreo", "periodo": per, "cantidad": 99, "motivo": "Reunión mensual: pedido de distribuidor"})
+            aid = r.json()["id"]
+            ok((await c.get(f"/api/forecast/plan?sku=SEM-100&desde={per}&hasta={per}", headers=H)).json()["filas"][0]["plan"] != 99, "borrador no cambia el plan")
+            await c.post(f"/api/ajustes/{aid}/resolver", headers=H, json={"decision": "aprobado"})
+            ok((await c.get(f"/api/forecast/plan?sku=SEM-100&desde={per}&hasta={per}", headers=H)).json()["filas"][0]["plan"] == 99, "aprobado cambia el plan")
+
+            # ---- asistente IA ----
+            r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Cómo está el stock de SEM-100?"}]})
+            d = r.json()
+            ok(r.status_code == 200 and d["acciones"][0]["herramienta"] == "consultar_stock_compra" and d["texto"].startswith("Respuesta"), "IA consulta herramienta y responde")
+            ok(llamadas_ia[0]["model"] == "claude-haiku-5-5" and "tools" in llamadas_ia[0], "IA usa Haiku 5.5 con herramientas")
+            r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "Aplica lo de la minuta de hoy"}]})
+            borr = (await c.get("/api/ajustes?estado=borrador", headers=H)).json()
+            ok(any(x["origen"] == "ia" and x["sku"] == "REF-200" for x in borr), "IA deja ajuste en borrador")
+            e = (await c.get("/api/ia/estado", headers=H)).json()
+            ok(0 < e["gastado_mxn"] < 1, f"gasto IA registrado en pesos ({e['gastado_mxn']})")
+            ia.PRESUPUESTO_MXN = 0.0001
+            r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "hola"}]})
+            ok("presupuesto" in r.json()["texto"], "tope de presupuesto detiene al asistente")
+
+            # ---- tablero y tarea nocturna ----
+            t = (await c.get("/api/tablero", headers=H)).json()
+            ok(t["semaforo"]["en_seguridad"] >= 1 and t["forecast"] is not None, "tablero con semaforo y forecast")
+            ok((await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "malo"})).status_code == 403, "tarea nocturna protegida")
+            ok((await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "tok"})).status_code == 200, "tarea nocturna corre")
+            ok((await c.get("/api/cargas/plantilla", headers=H)).status_code == 200, "plantilla de carga semanal")
+            ok((await c.get("/api/perdidas/semanas", headers=H)).status_code == 200, "estado de semanas de ventas perdidas")
+
+asyncio.run(main())
+print("FALLAS:", fallas or "ninguna")
+sys.exit(1 if fallas else 0)
