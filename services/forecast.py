@@ -142,7 +142,7 @@ def semaforo(disponible, ss, punto_reorden):
     return "ok"
 
 
-async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, canal_factor: str = None, solo_alertas: bool = False, texto: str = None) -> dict:
+async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, canal_factor: str = None, solo_alertas: bool = False, texto: str = None, solo_estrellas: bool = False) -> dict:
     """Requerimiento de compra por SKU.
     linea_demanda = max(0, demanda_cobertura - excedente)   donde excedente = max(0, disponible + en_camino - ss)
     linea_urgente = max(0, ss - (disponible + en_camino))   reposicion del stock de seguridad
@@ -174,6 +174,10 @@ async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, 
         skus = {s for s in skus if texto.strip().upper() in s.upper()}
     prods = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_(list(skus))))).scalars()} if skus else {}
     periodos = sorted({p for d in demanda.values() for p in d})
+    from services import margen
+    cuad = {k: v["cuadrante"] for k, v in (await margen.calcular(db))["skus"].items()}
+    if solo_estrellas:
+        skus = {s for s in skus if cuad.get(s) == "estrella"}
     filas = []
     for s in skus:
         lt = (prods[s].lead_time_meses if s in prods and prods[s].lead_time_meses else LEAD_TIME_MESES)
@@ -199,9 +203,10 @@ async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, 
                       "demanda_mensual": round(prom, 2), "demanda_cobertura": round(dem_cob, 2), "punto_reorden": round(pr, 2),
                       "linea_demanda": round(lin_dem, 2), "linea_urgente": round(urgente, 2), "total": round(lin_dem + urgente, 2),
                       "monto_estimado": round((lin_dem + urgente) * (p.costo if p and p.costo else 0), 2),
-                      "semaforo": sem, "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
+                      "semaforo": sem, "cuadrante": cuad.get(s), "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
     orden = {"sin_stock": 0, "en_seguridad": 1, "reordenar": 2, "ok": 3}
-    filas.sort(key=lambda f: (orden[f["semaforo"]], -f["total"]))
+    # dentro del mismo semaforo, las estrellas (mucha venta y mucho margen) van primero
+    filas.sort(key=lambda f: (orden[f["semaforo"]], f["cuadrante"] != "estrella", -f["total"]))
     return {"cortes_stock": cortes, "cobertura_meses": COBERTURA_MESES, "factor": factor, "canal_factor": canal_factor or None, "filas": filas}
 
 

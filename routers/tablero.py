@@ -30,8 +30,10 @@ async def tablero(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectu
     semana_pasada = semana_iso(hoy() - timedelta(weeks=1))
     cerrada = bool((await db.execute(select(CierreSemana).where(CierreSemana.semana == semana_pasada))).scalar_one_or_none())
     c = await forecast.corrida_vigente(db)
+    estrellas = [f for f in req["filas"] if f.get("cuadrante") == "estrella" and f["semaforo"] in ("sin_stock", "en_seguridad", "reordenar")]
     return {
         "semaforo": sem,
+        "estrellas_en_riesgo": [{"sku": f["sku"], "descripcion": f["descripcion"], "semaforo": f["semaforo"], "disponible": f["disponible"], "total": f["total"]} for f in estrellas[:10]],
         "urgentes": [f for f in req["filas"] if f["linea_urgente"] > 0][:10],
         "atipicas_pendientes": await contar(Atipica, Atipica.estado == "pendiente"),
         "atipicas_no_notificadas": await contar(Atipica, Atipica.estado == "pendiente", Atipica.notificada == False),  # noqa: E712

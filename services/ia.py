@@ -62,6 +62,8 @@ HERRAMIENTAS = [
      "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"]}},
     {"name": "listar_alertas_compra", "description": "SKUs en alerta (sin stock, en stock de seguridad o por reordenar), los mas criticos primero.",
      "input_schema": {"type": "object", "properties": {"limite": {"type": "integer", "default": 20}}}},
+    {"name": "consultar_margen", "description": "Matriz margen-rotacion de los ultimos 12 meses: estrellas (muchas ventas, mucho margen), volumen, joyas y por revisar, con su stock.",
+     "input_schema": {"type": "object", "properties": {"cuadrante": {"type": "string", "enum": ["estrella", "volumen", "joya", "revisar"]}}}},
     {"name": "consultar_atipicas", "description": "Ventas atipicas detectadas (pendientes o revisadas).",
      "input_schema": {"type": "object", "properties": {"estado": {"type": "string", "enum": ["pendiente", "revisada"]}}}},
     {"name": "consultar_ventas_perdidas", "description": "Backorders y ventas perdidas de los ultimos meses, agrupadas por SKU y canal.",
@@ -123,6 +125,13 @@ async def ejecutar(nombre: str, args: dict, db: AsyncSession, u: Usuario) -> dic
     if nombre == "listar_alertas_compra":
         r = await forecast.requerimiento(db, solo_alertas=True)
         return {"cortes_stock": r["cortes_stock"], "filas": r["filas"][:max(1, min(50, int(args.get("limite") or 20)))]}
+    if nombre == "consultar_margen":
+        from services import margen
+        req = await forecast.requerimiento(db)
+        r = await margen.reporte(db, {f["sku"]: f["semaforo"] for f in req["filas"]})
+        c = args.get("cuadrante")
+        return {"cortes": {"piezas_12m": r["corte_volumen"], "margen": r["corte_margen"]}, "cuadrantes": r["cuadrantes"],
+                "skus": [x for x in r["skus"] if not c or x["cuadrante"] == c][:40], "nota": "Margen sobre costo actual del producto."}
     if nombre == "consultar_atipicas":
         q = select(Atipica).where(Atipica.estado == (args.get("estado") or "pendiente")).order_by(Atipica.monto.desc()).limit(40)
         return {"atipicas": _filtrar([{"sku": a.sku, "canal": a.canal, "periodo": a.periodo, "cantidad": a.cantidad, "esperado": a.esperado,

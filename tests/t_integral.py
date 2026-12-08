@@ -247,6 +247,24 @@ async def main():
             inv = (await c.get("/api/reportes/inventario", headers=H)).json()
             ok(sum(c_["skus"] for c_ in inv["cubetas"]) >= 3, "cubetas de cobertura")
 
+            # ---- matriz margen-rotacion ----
+            from models import Producto
+            async with AsyncSessionLocal() as db:
+                for sku_, costo_ in (("SEM-100", 400), ("REF-200", 900), ("REF-300", 300)):
+                    p_ = await db.get(Producto, sku_); p_.costo = costo_
+                await db.commit()
+            mg = (await c.get("/api/reportes/margen", headers=H)).json()
+            cu = {x["sku"]: x["cuadrante"] for x in mg["skus"]}
+            ok(cu.get("SEM-100") == "estrella", f"SEM-100 (mucha venta, 60 % margen) es estrella {cu}")
+            ok(cu.get("REF-200") == "volumen" or cu.get("REF-200") == "revisar", "REF-200 (10 % margen) queda en margen bajo")
+            ok(cu.get("REF-300") == "joya", "REF-300 (poca venta, 70 % margen) es joya")
+            ok(len(mg["cuadrantes"]) == 4 and mg["lecturas"], "reporte margen con 4 cuadrantes y lecturas")
+            ok(any("estrella" in l for l in mg["lecturas"]), "lectura menciona estrellas en riesgo o no")
+            cmp_ = (await c.get("/api/forecast/compras?solo_estrellas=true", headers=H)).json()["filas"]
+            ok([f_["sku"] for f_ in cmp_] == ["SEM-100"], "filtro solo estrellas en compras")
+            tb = (await c.get("/api/tablero", headers=H)).json()
+            ok(tb["estrellas_en_riesgo"] and tb["estrellas_en_riesgo"][0]["sku"] == "SEM-100", "tablero avisa estrella en riesgo")
+
 asyncio.run(main())
 print("FALLAS:", fallas or "ninguna")
 sys.exit(1 if fallas else 0)

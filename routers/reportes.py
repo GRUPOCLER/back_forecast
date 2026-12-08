@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import Usuario
 from auth import lectura, canales_de
-from services import reportes
+from services import reportes, margen, forecast
 
 router = APIRouter()
 
@@ -31,3 +31,9 @@ async def perdidas(meses: int = 6, db: AsyncSession = Depends(get_db), u: Usuari
 @router.get("/abc-xyz")
 async def abc_xyz(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
     return await reportes.abc_xyz(db)
+
+
+@router.get("/margen")
+async def margen_rotacion(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    req = await forecast.requerimiento(db)
+    return await margen.reporte(db, {f["sku"]: f["semaforo"] for f in req["filas"]})

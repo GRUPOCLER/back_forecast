@@ -56,8 +56,8 @@ async def serie(sku: str, canal: str = "", db: AsyncSession = Depends(get_db), u
 
 
 @router.get("/compras")
-async def compras(sku: str = "", texto: str = "", solo_alertas: bool = False, factor: float = 1.0, canal_factor: str = "",
+async def compras(sku: str = "", texto: str = "", solo_alertas: bool = False, solo_estrellas: bool = False, factor: float = 1.0, canal_factor: str = "",
                   db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
     if not 0 <= factor <= 5:
         raise HTTPException(400, "El factor de simulación debe estar entre 0 y 5.")
-    return await forecast.requerimiento(db, sku=sku or None, factor=factor, canal_factor=canal_factor or None, solo_alertas=solo_alertas, texto=texto or None)
+    return await forecast.requerimiento(db, sku=sku or None, factor=factor, canal_factor=canal_factor or None, solo_alertas=solo_alertas, texto=texto or None, solo_estrellas=solo_estrellas)
