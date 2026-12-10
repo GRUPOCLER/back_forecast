@@ -34,19 +34,30 @@ def separar_etiquetas(texto) -> list:
     return [x for x in (texto or "").split(SEP_ETIQUETAS) if x]
 
 
+async def vendedor_primero(db) -> bool:
+    """Que manda despues de la excepcion por cliente: el vendedor (por omision) o el equipo de ventas del pedido."""
+    from models import Parametro
+    v = (await db.execute(select(Parametro.valor).where(Parametro.clave == "canal_vendedor_primero"))).scalar()
+    return True if v is None else bool(v)
+
+
 async def resolutor_canal(db):
-    """Funcion (equipo, etiquetas, cliente) -> canal. Orden: excepcion por cliente > equipo de ventas > etiqueta del
-    cliente (la de mayor prioridad; si empatan, la primera en orden alfabetico) > SIN CANAL."""
+    """Funcion (equipo, etiquetas, cliente, vendedor) -> canal. Orden: excepcion por cliente > vendedor > equipo de
+    ventas (o equipo > vendedor, segun la configuracion) > etiqueta (mayor prioridad; si empatan, orden alfabetico) > SIN CANAL."""
     reglas = list((await db.execute(select(MapeoCanal).order_by(MapeoCanal.prioridad.desc(), MapeoCanal.valor))).scalars())
     por_cliente = {norm(r.valor): r.canal for r in reglas if r.tipo == "cliente"}
+    por_vendedor = {norm(r.valor): r.canal for r in reglas if r.tipo == "vendedor"}
     por_equipo = {norm(r.valor): r.canal for r in reglas if r.tipo == "equipo"}
     por_etiqueta = [(norm(r.valor), r.canal) for r in reglas if r.tipo == "etiqueta"]
+    orden = [(por_vendedor, "v"), (por_equipo, "e")] if await vendedor_primero(db) else [(por_equipo, "e"), (por_vendedor, "v")]
 
-    def resolver(equipo, etiquetas, cliente=None):
+    def resolver(equipo, etiquetas, cliente=None, vendedor=None):
         if cliente and norm(cliente) in por_cliente:
             return por_cliente[norm(cliente)]
-        if equipo and norm(equipo) in por_equipo:
-            return por_equipo[norm(equipo)]
+        for tabla, k in orden:
+            x = vendedor if k == "v" else equipo
+            if x and norm(x) in tabla:
+                return tabla[norm(x)]
         tn = {norm(t) for t in etiquetas or []}
         for valor, canal in por_etiqueta:
             if valor in tn:
@@ -93,7 +104,7 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
         filas, errores = [], []
         for v in ventas:
             if erp == "ODOO":
-                canal = resolver(v.get("equipo"), v.get("etiquetas"), v.get("cliente"))
+                canal = resolver(v.get("equipo"), v.get("etiquetas"), v.get("cliente"), v.get("vendedor"))
             else:
                 canal = canales.get(norm(v["canal"]))
                 if not canal:

@@ -163,6 +163,15 @@ async def main():
             mp = (await c.get("/api/admin/canales/mapa", headers=H)).json()
             ok(mp["cobertura"] == 1.0 and r["lineas_movidas"] > 0, "volver a asignar el equipo recupera la cobertura")
             ok((await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "equipo", "valor": "X", "canal": "No existe"})).status_code == 400, "valida canal")
+            ok(any(v["valor"] == "Vendedor B" and v["relacionados"] == ["Mayoreo Equipos"] for v in mp["vendedores"]), "mapa trae vendedores con su equipo")
+            r = (await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "vendedor", "valor": "Vendedor B", "canal": "EFCO"})).json()
+            ok(r["hacia"].get("EFCO") == 1, f"vendedor manda sobre equipo por omision: {r}")
+            r = (await c.put("/api/admin/canales/orden", headers=H, json={"manda": "equipo"})).json()
+            ok(r["hacia"].get("Mayoreo") == 1, "si manda el equipo, la venta regresa al canal del equipo")
+            await c.put("/api/admin/canales/orden", headers=H, json={"manda": "vendedor"})
+            r = (await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "vendedor", "valor": "Vendedor B", "canal": ""})).json()
+            mp = (await c.get("/api/admin/canales/mapa", headers=H)).json()
+            ok(mp["cobertura"] == 1.0 and mp["vendedor_primero"] and r["hacia"].get("Mayoreo") == 1, "quitar regla de vendedor deja todo como antes")
             ok(len((await c.get("/api/admin/productos?q=SEM", headers=H)).json()[0]["descripcion"]) <= 300, "descripcion larga recortada a 300")
 
             # ---- archivo semanal R1 ----

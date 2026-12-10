@@ -66,9 +66,22 @@ async def mapa_canales(meses: int = 24, db: AsyncSession = Depends(get_db), u: U
     return await canales.mapa(db, max(3, min(60, meses)))
 
 
+@router.put("/canales/orden")
+async def orden_canales(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+    """{manda: 'vendedor' | 'equipo'}: que regla gana cuando el vendedor y el equipo del pedido apuntan a canales distintos."""
+    from services import canales
+    manda = body.get("manda")
+    if manda not in ("vendedor", "equipo"):
+        raise HTTPException(400, "Indica si manda el vendedor o el equipo.")
+    await canales.fijar_orden(db, manda == "vendedor")
+    r = await canales.reaplicar(db)
+    await bitacora(db, u.usuario, "mapeo_orden", f"manda {manda}; {r['lineas_movidas']} líneas reasignadas")
+    return {"ok": True, **r}
+
+
 @router.put("/canales/regla")
 async def guardar_regla(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
-    """{tipo: cliente|equipo|etiqueta, valor, canal (vacio = quitar), prioridad}. Se aplica de inmediato a las ventas
+    """{tipo: cliente|vendedor|equipo|etiqueta, valor, canal (vacio = quitar), prioridad}. Se aplica de inmediato a las ventas
     de Odoo ya cargadas (no hace falta volver a sincronizar)."""
     from services import canales
     tipo, valor, canal = body.get("tipo"), str(body.get("valor", "")).strip(), str(body.get("canal") or "").strip() or None
