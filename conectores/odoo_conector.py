@@ -8,7 +8,7 @@ Campos supuestos (confirmar con /api/odoo/diagnostico):
   stock.location: warehouse_id
   purchase.order.line: order_id, product_id, product_qty, qty_received, date_planned, date_order, partner_id, display_type (OC abiertas y ultima compra)
   stock.warehouse.orderpoint: product_id, warehouse_id, product_min_qty, product_max_qty, trigger
-  product.product: default_code, name, categ_id, standard_price, lst_price, type, is_storable
+  product.product: default_code, name, categ_id, standard_price, lst_price, type, is_storable, sale_ok
   account.move.line: move_id, product_id, quantity, price_subtotal, display_type, date (lineas de producto de facturas)
   account.move: invoice_date, move_type, state, partner_id, team_id, invoice_user_id, name, invoice_origin
 """
@@ -21,7 +21,7 @@ LOTE = 2000
 CODIGOS_EXCLUIR = {norm(c) for c in os.getenv("CODIGOS_EXCLUIR", "ANTICIPO").split(",") if c.strip()}
 # Fuente de la venta: "facturas" (facturado neto de notas de credito, lo que pidio Direccion) o "pedidos" (pedidos confirmados)
 VENTAS_FUENTE = os.getenv("VENTAS_FUENTE", "facturas").strip().lower()
-# Solo productos que se comercializan: inventariables (is_storable); fuera servicios, combos, sin producto y categorias excluidas
+# Solo productos que se comercializan: marcados "Se puede vender" (sale_ok), inventariables (is_storable); fuera servicios, combos, sin producto y categorias excluidas
 SOLO_INVENTARIABLES = os.getenv("VENTAS_SOLO_INVENTARIABLES", "1") == "1"
 CATEGORIAS_EXCLUIR = [norm(c) for c in os.getenv("CATEGORIAS_EXCLUIR", "ACTIVO FIJO,ACTIVOS FIJOS").split(",") if c.strip()]
 ULTIMA_EXCLUSION: dict = {}   # lo que se dejo fuera en la ultima lectura de ventas (se reporta en la sincronizacion)
@@ -34,7 +34,7 @@ CAMPOS = {
     "stock.location": ["warehouse_id", "usage"],
     "purchase.order.line": ["order_id", "product_id", "product_qty", "qty_received", "date_planned", "date_order", "partner_id", "display_type"],
     "stock.warehouse.orderpoint": ["product_id", "warehouse_id", "product_min_qty", "product_max_qty", "trigger"],
-    "product.product": ["default_code", "name", "categ_id", "standard_price", "lst_price", "product_tmpl_id", "type", "is_storable"],
+    "product.product": ["default_code", "name", "categ_id", "standard_price", "lst_price", "product_tmpl_id", "type", "is_storable", "sale_ok"],
     "account.move.line": ["move_id", "product_id", "quantity", "price_subtotal", "display_type", "date"],
     "account.move": ["invoice_date", "move_type", "state", "partner_id", "team_id", "invoice_user_id", "name", "invoice_origin"],
     "product.supplierinfo": ["product_tmpl_id", "product_id", "min_qty", "delay", "sequence", "partner_id"],
@@ -70,12 +70,13 @@ async def productos_por_id(ids) -> dict:
     try:
         leidos = await _leer("product.product", ids, CAMPOS["product.product"])
     except Exception:   # version sin type / is_storable: se lee sin ellos y no se filtra por tipo
-        leidos = await _leer("product.product", ids, [c for c in CAMPOS["product.product"] if c not in ("type", "is_storable")])
+        leidos = await _leer("product.product", ids, [c for c in CAMPOS["product.product"] if c not in ("type", "is_storable", "sale_ok")])
     for pid, r in leidos.items():
         # textos recortados al tamano de las columnas (hay descripciones y rutas de categoria muy largas)
         out[pid] = {"sku": (norm(r.get("default_code")) or f"ID-{pid}")[:80], "descripcion": " ".join(str(r.get("name") or "").split())[:300],
                     "categoria": str(_m2o(r.get("categ_id"))[1] or "")[:150], "costo": r.get("standard_price") or 0, "precio": r.get("lst_price") or 0,
-                    "_tmpl": _m2o(r.get("product_tmpl_id"))[0], "_tipo": r.get("type"), "_inventariable": r.get("is_storable")}
+                    "_tmpl": _m2o(r.get("product_tmpl_id"))[0], "_tipo": r.get("type"), "_inventariable": r.get("is_storable"),
+                    "_vendible": r.get("sale_ok")}
     await _proveedor(out)
     for v in out.values():
         v.pop("_tmpl", None)
@@ -88,6 +89,8 @@ def motivo_exclusion(prod) -> str | None:
         return "sin_producto"
     if prod["sku"] in CODIGOS_EXCLUIR:
         return "codigo_excluido"
+    if prod.get("_vendible") is False:   # "Se puede vender" desmarcado: activos fijos y articulos de uso interno
+        return "no_comercializable"
     if prod.get("_tipo") in ("service", "combo"):
         return "servicio"
     if SOLO_INVENTARIABLES and prod.get("_inventariable") is False:
@@ -100,7 +103,7 @@ def motivo_exclusion(prod) -> str | None:
 
 def _limpiar(prods: dict) -> list:
     for v in prods.values():
-        v.pop("_tipo", None); v.pop("_inventariable", None)
+        v.pop("_tipo", None); v.pop("_inventariable", None); v.pop("_vendible", None)
     return list(prods.values())
 
 

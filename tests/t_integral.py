@@ -41,13 +41,13 @@ for k in range(30, -1, -1):
                         "user_id": [50, "Vendedor B"] if cant == 400 else [51, "Vendedor A"]})
         lineas.append({"id": lid, "order_id": [pid, f"S{pid:05d}"], "product_id": [sku_id, "x"], "product_uom_qty": cant,
                        "price_subtotal": cant * 1000, "display_type": False})
-PRODUCTOS = {1: "SEM-100", 2: "REF-200", 3: "REF-300", 9: "ANTICIPO", 10: "SERV-INST", 11: "MONTACARGAS-01"}
+PRODUCTOS = {1: "SEM-100", 2: "REF-200", 3: "REF-300", 9: "ANTICIPO", 10: "SERV-INST", 11: "MONTACARGAS-01", 12: "AF-CAMIONETA"}
 # facturas: una por pedido + una nota de credito (devolucion), un servicio y la venta de un activo fijo
 movs = [{"id": x["id"], "invoice_date": x["date_order"][:10], "move_type": "out_invoice", "state": "posted", "partner_id": x["partner_id"],
          "team_id": x["team_id"], "invoice_user_id": x["user_id"], "name": f"INV/{x['id']:05d}", "invoice_origin": x["name"]} for x in pedidos]
 amls = [{"id": l["id"], "move_id": [l["order_id"][0], "INV"], "product_id": l["product_id"], "quantity": l["product_uom_qty"],
          "price_subtotal": l["price_subtotal"], "display_type": "product", "date": next(x for x in pedidos if x["id"] == l["order_id"][0])["date_order"][:10]} for l in lineas]
-_extra = [(9001, "out_refund", 2, 3, 3000), (9002, "out_invoice", 10, 1, 8000), (9003, "out_invoice", 11, 1, 250000)]
+_extra = [(9001, "out_refund", 2, 3, 3000), (9002, "out_invoice", 10, 1, 8000), (9003, "out_invoice", 11, 1, 250000), (9004, "out_invoice", 12, 1, 400000)]
 for mid, tipo, prod, cant, monto in _extra:
     movs.append({"id": mid, "invoice_date": f"{ULT}-15", "move_type": tipo, "state": "posted", "partner_id": [102, "Cliente 2"],
                  "team_id": [7, "Mayoreo Equipos"], "invoice_user_id": [51, "Vendedor A"], "name": f"RINV/{mid}", "invoice_origin": ""})
@@ -82,7 +82,7 @@ def handler(req):
         if modelo == "product.product":
             res = [{"id": i, "default_code": PRODUCTOS.get(i, ""), "name": f"Producto {i} " + "DESCRIPCION MUY LARGA " * 30,
                     "categ_id": [1, "Todos / Activos fijos / Montacargas" if i == 11 else "Todos / Vendibles / " * 20 + "Equipos"], "standard_price": 500, "lst_price": 1000,
-                    "type": "service" if i == 10 else "consu", "is_storable": i != 10} for i in ids]
+                    "type": "service" if i == 10 else "consu", "is_storable": i != 10, "sale_ok": i != 12} for i in ids]
         elif modelo == "res.partner":
             res = [{"id": i, "category_id": [3]} for i in ids]
         elif modelo == "res.partner.category":
@@ -163,7 +163,7 @@ async def main():
             ok(s["ventas"] > 50 and s["stock"] == 2 and s["oc"] == 1 and s["seguridad"] == 1, "sincronizacion trae ventas, stock, OC y seguridad")
             ok(s["sin_canal"] == 0, "todas las ventas con canal por equipo")
             ex = s.get("ventas_excluidas", {})
-            ok(ex.get("fuente") == "facturas" and ex.get("servicio", {}).get("lineas") == 1 and ex.get("categoria_excluida", {}).get("ejemplos") == ["MONTACARGAS-01"],
+            ok(ex.get("fuente") == "facturas" and ex.get("servicio", {}).get("lineas") == 1 and ex.get("no_comercializable", {}).get("ejemplos") == ["AF-CAMIONETA"] and ex.get("categoria_excluida", {}).get("ejemplos") == ["MONTACARGAS-01"],
                f"solo productos comercializables: fuera servicios y activos fijos {ex}")
             from database import AsyncSessionLocal as _ASL
             async with _ASL() as db:
