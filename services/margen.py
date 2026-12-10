@@ -9,7 +9,6 @@ Cruza cuanto se vende (piezas de los ultimos 12 meses) contra cuanto deja (marge
 Cortes: volumen alto = piezas >= mediana de los SKU con venta; margen alto = margen % >= margen promedio ponderado.
 Se pueden fijar con MARGEN_CORTE_PCT (ej. 30) y VOLUMEN_CORTE_PERCENTIL (ej. 50)."""
 import os
-from collections import defaultdict
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from models import Venta, Producto

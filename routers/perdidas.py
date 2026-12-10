@@ -6,7 +6,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import VentaPerdida, CierreSemana, Canal, Usuario
-from auth import captura, lectura, bitacora, canales_de, puede_canal, usuario_actual
+from auth import captura, lectura, bitacora, canales_de, puede_canal
 from services.util import fecha, periodo, semana_iso, hoy, leer_hojas, excel, num, norm
 
 router = APIRouter()

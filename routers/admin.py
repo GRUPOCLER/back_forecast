@@ -1,10 +1,10 @@
 """Administracion: canales, mapeo de canal (equipo/etiqueta de Odoo), equivalencias de SKU, productos, Odoo y bitacora."""
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from fastapi.responses import Response
-from sqlalchemy import select, delete, func
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
-from models import Canal, MapeoCanal, Equivalencia, Producto, Bitacora, Usuario, Venta, Parametro
+from models import Canal, Equivalencia, Producto, Bitacora, Usuario, Parametro
 from auth import solo_admin, planeacion, lectura, bitacora
 from conectores.base import ERPS, SIN_CANAL
 from services import odoo
@@ -34,29 +34,6 @@ async def guardar_canal(body: dict, db: AsyncSession = Depends(get_db), u: Usuar
     await db.commit()
     await bitacora(db, u.usuario, "canal", nombre)
     return {"id": c.id, "nombre": c.nombre}
-
-
-@router.get("/mapeo")
-async def mapeo(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
-    return [{"id": m.id, "tipo": m.tipo, "valor": m.valor, "canal": m.canal, "prioridad": m.prioridad}
-            for m in (await db.execute(select(MapeoCanal).order_by(MapeoCanal.tipo, MapeoCanal.valor))).scalars()]
-
-
-@router.post("/mapeo")
-async def guardar_mapeo(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
-    """Compatibilidad: crea o cambia una regla y la aplica a las ventas ya cargadas."""
-    return await guardar_regla(body, db, u)
-
-
-@router.delete("/mapeo/{mid}")
-async def borrar_mapeo(mid: int, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
-    from services import canales
-    m = await db.get(MapeoCanal, mid)
-    if m:
-        await canales.guardar_regla(db, m.tipo, m.valor, None)
-    r = await canales.reaplicar(db)
-    await bitacora(db, u.usuario, "mapeo_borrado", f"{mid}; {r['lineas_movidas']} líneas reasignadas")
-    return {"ok": True, **r}
 
 
 @router.get("/canales/mapa")
@@ -94,17 +71,6 @@ async def guardar_regla(body: dict, db: AsyncSession = Depends(get_db), u: Usuar
     return {"ok": True, **r}
 
 
-@router.get("/odoo/valores")
-async def valores_odoo(u: Usuario = Depends(planeacion)):
-    """Equipos de venta y etiquetas de cliente que existen en Odoo, para armar el mapeo a canales."""
-    try:
-        equipos = [r["name"] for r in await odoo.search_read("crm.team", [], ["name"], orden="name")]
-        etiquetas = [r["name"] for r in await odoo.search_read("res.partner.category", [], ["name"], orden="name")]
-    except Exception as e:
-        raise HTTPException(502, f"No se pudo leer Odoo: {e}")
-    return {"equipos": equipos, "etiquetas": etiquetas}
-
-
 @router.get("/odoo/estado")
 async def estado_odoo(u: Usuario = Depends(planeacion)):
     return await odoo.estado()
@@ -114,14 +80,6 @@ async def estado_odoo(u: Usuario = Depends(planeacion)):
 async def diagnostico_odoo(u: Usuario = Depends(planeacion)):
     from conectores import odoo_conector
     return await odoo_conector.diagnostico()
-
-
-@router.get("/sin-canal")
-async def sin_canal(db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
-    """Ventas que no se pudieron asignar a un canal (falta mapeo)."""
-    filas = (await db.execute(select(Venta.cliente, func.count(), func.sum(Venta.monto)).where(Venta.canal == SIN_CANAL)
-                              .group_by(Venta.cliente).order_by(func.sum(Venta.monto).desc()).limit(100))).all()
-    return [{"cliente": c, "lineas": n, "monto": float(m or 0)} for c, n, m in filas]
 
 
 @router.get("/equivalencias")

@@ -8,7 +8,7 @@ se recalcula en la base (segundos) sin volver a leer Odoo. Orden de las reglas:
   5. SIN CANAL.
 SAP y Retail ONE traen el canal en el archivo: no les aplica nada de esto."""
 from collections import defaultdict
-from sqlalchemy import select, update, and_, func, text
+from sqlalchemy import select, and_, func, text
 from models import Venta, MapeoCanal, Canal
 from services.sincronizar import resolutor_canal, separar_etiquetas, vendedor_primero, SIN_CANAL
 from services.util import norm, sumar_meses, ultimo_mes_cerrado

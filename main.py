@@ -60,11 +60,15 @@ else:
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
+# escrituras que no cambian datos de negocio: no hace falta tirar la cache ni recalcular el tablero
+SIN_INVALIDAR = ("/api/auth/", "/api/ia/chat", "/api/cargas/actualizar")
+
+
 @app.middleware("http")
 async def _vaciar_cache(request, call_next):
-    """Cualquier escritura exitosa invalida los calculos guardados."""
+    """Cualquier escritura exitosa de datos invalida los calculos guardados."""
     r = await call_next(request)
-    if request.method not in ("GET", "HEAD", "OPTIONS") and r.status_code < 400:
+    if request.method not in ("GET", "HEAD", "OPTIONS") and r.status_code < 400 and not request.url.path.startswith(SIN_INVALIDAR):
         cache.limpiar()
         cache.precalentar(_calentar)
     return r
@@ -72,9 +76,10 @@ async def _vaciar_cache(request, call_next):
 
 async def _calentar():
     from routers.tablero import _tablero
-    from services import forecast, reportes
+    from services import reportes, forecast
     async with AsyncSessionLocal() as db:
-        await cache.memo(("tablero", None), lambda: _tablero(db, None))
+        await cache.memo(("tablero", None), lambda: _tablero(db, None))      # el tablero ya deja listo el requerimiento y el margen
+        await cache.memo(("forecast_general", None), lambda: forecast.vista_general(db, None))
         await cache.memo(("resumen", None), lambda: reportes.resumen(db, None))
 
 

@@ -1,6 +1,5 @@
 """Cargas: sincronizacion con Odoo y archivos semanales de SAP y R1."""
 import json, os
-from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header
 from fastapi.responses import Response
 from sqlalchemy import select, func

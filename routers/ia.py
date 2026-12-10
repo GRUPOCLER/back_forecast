@@ -21,9 +21,13 @@ async def chat(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depe
     if not isinstance(historial, list):
         raise HTTPException(400, "Formato inválido.")
     try:
-        return await ia.conversar(db, u, historial, body.get("contexto"))
+        r = await ia.conversar(db, u, historial, body.get("contexto"))
     except RuntimeError as e:
         raise HTTPException(502, str(e))
+    if any(a["herramienta"] == "proponer_ajuste" and a["ok"] for a in r.get("acciones", [])):
+        from services import cache
+        cache.limpiar()          # el chat no invalida la cache salvo que haya dejado un ajuste en borrador
+    return r
 
 
 @router.get("/uso")

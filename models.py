@@ -1,6 +1,6 @@
 """Modelo de datos comun. Ninguna tabla sabe de que ERP viene el dato salvo por la columna erp_origen
 (ODOO, SAP, R1). El motor de forecast solo lee estas tablas."""
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, Date, Numeric, Text, Float, UniqueConstraint, Index, func
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Date, Text, Float, UniqueConstraint, Index, func
 from database import Base
 
 
@@ -82,8 +82,8 @@ class Venta(Base):
     ref_origen = Column(String(80), nullable=False)
     fecha = Column(Date, nullable=False, index=True)
     periodo = Column(String(7), nullable=False, index=True)   # AAAA-MM
-    sku = Column(String(80), nullable=False, index=True)
-    canal = Column(String(80), nullable=False, index=True)    # se guarda el canal al momento de la venta
+    sku = Column(String(80), nullable=False)                   # indice compuesto sku+canal+periodo (arriba) cubre las busquedas por sku
+    canal = Column(String(80), nullable=False)                 # se guarda el canal al momento de la venta
     almacen = Column(String(80))
     cliente = Column(String(200))
     documento = Column(String(80))
@@ -161,7 +161,7 @@ class ForecastValor(Base):
     __tablename__ = "forecast_valores"
     __table_args__ = (Index("ix_fv_corrida_sku_canal", "corrida_id", "sku", "canal"),)
     id = Column(Integer, primary_key=True, autoincrement=True)
-    corrida_id = Column(Integer, nullable=False, index=True)
+    corrida_id = Column(Integer, nullable=False)       # lo cubre ix_fv_corrida_sku_canal
     sku = Column(String(80), nullable=False)
     canal = Column(String(80), nullable=False)
     periodo = Column(String(7), nullable=False)

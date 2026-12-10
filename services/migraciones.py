@@ -18,6 +18,10 @@ COLUMNAS = [
 ]
 
 
+# indices que sobran porque un indice compuesto ya los cubre: solo cuestan espacio y hacen mas lentas las cargas
+INDICES_SOBRANTES = ["ix_ventas_sku", "ix_ventas_canal", "ix_forecast_valores_corrida_id"]
+
+
 async def aplicar(engine):
     async with engine.begin() as c:
         existentes = await c.run_sync(lambda s: {t: {col["name"] for col in inspect(s).get_columns(t)} for t in inspect(s).get_table_names()})
@@ -25,3 +29,5 @@ async def aplicar(engine):
             if tabla in existentes and col not in existentes[tabla]:
                 await c.execute(text(f"ALTER TABLE {tabla} ADD COLUMN {col} {ddl}"))
                 print(f"[migracion] {tabla}.{col} agregada", flush=True)
+        for ix in INDICES_SOBRANTES:
+            await c.execute(text(f"DROP INDEX IF EXISTS {ix}"))

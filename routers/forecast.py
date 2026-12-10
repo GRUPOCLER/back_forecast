@@ -72,12 +72,40 @@ async def serie(sku: str, canal: str = "", db: AsyncSession = Depends(get_db), u
             "explicacion": explicacion}
 
 
+ORDEN_POL = ["quiebre", "urge_anticipar", "critico", "ordenar", "ok", "sobreinventario", "sin_dato"]
+
+
 @router.get("/compras")
 async def compras(sku: str = "", texto: str = "", solo_alertas: bool = False, solo_estrellas: bool = False, factor: float = 1.0, canal_factor: str = "",
-                  db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+                  vista: str = "", estado: str = "", limite: int = 300, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Requerimiento de compra. vista=politica|odoo ordena y resume en el servidor y devuelve solo 'limite' filas
+    (0 = todas, para el CSV); asi el navegador no recibe miles de filas que no va a mostrar."""
     if not 0 <= factor <= 5:
         raise HTTPException(400, "El factor de simulación debe estar entre 0 y 5.")
-    return await forecast.requerimiento(db, sku=sku or None, factor=factor, canal_factor=canal_factor or None, solo_alertas=solo_alertas, texto=texto or None, solo_estrellas=solo_estrellas)
+    r = await forecast.requerimiento(db, sku=sku or None, factor=factor, canal_factor=canal_factor or None, solo_alertas=solo_alertas and vista != "politica",
+                                     texto=texto or None, solo_estrellas=solo_estrellas)
+    if vista not in ("politica", "odoo"):
+        return r
+    filas = r["filas"]
+    if vista == "politica":
+        conteo = {}
+        for f in filas:
+            k = f["politica"]["estado"]
+            c = conteo.setdefault(k, {"n": 0, "monto": 0.0})
+            c["n"] += 1
+            c["monto"] += f["politica"]["valor_exceso"] if k == "sobreinventario" else f["politica"]["valor_compra"]
+        if solo_alertas:
+            filas = [f for f in filas if f["politica"]["estado"] not in ("ok", "sin_dato")]
+        if estado:
+            filas = [f for f in filas if f["politica"]["estado"] == estado]
+        filas = sorted(filas, key=lambda f: (ORDEN_POL.index(f["politica"]["estado"]) if f["politica"]["estado"] in ORDEN_POL else 9,
+                                             f.get("cuadrante") != "estrella", -f["politica"]["valor_compra"]))
+        extra = {"conteo": {k: {"n": v["n"], "monto": round(v["monto"], 2)} for k, v in conteo.items()}}
+    else:
+        extra = {"resumen": {"con_compra": sum(1 for f in filas if f["total"] > 0), "urgentes": round(sum(f["linea_urgente"] for f in filas), 1),
+                             "monto": round(sum(f["monto_estimado"] for f in filas), 2), "filas": len(filas)}}
+    total = len(filas)
+    return {**{k: v for k, v in r.items() if k != "filas"}, **extra, "total_filas": total, "filas": filas[:limite] if limite > 0 else filas}
 
 
 @router.get("/general")

@@ -337,7 +337,6 @@ async def abc_xyz(db: AsyncSession) -> dict:
     vig = await forecast.corrida_vigente(db)
     if not vig:
         return {"celdas": [], "lecturas": ["Aún no hay forecast calculado."], "politicas": POLITICAS}
-    precios = await _precios(db)
     _, series, montos = await forecast.historia(db, meses=12)
     clases = {}
     for sku, a, x in (await db.execute(select(ForecastValor.sku, ForecastValor.clase_abc, ForecastValor.clase_xyz).where(ForecastValor.corrida_id == vig.id).distinct())).all():

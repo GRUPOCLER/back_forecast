@@ -12,7 +12,6 @@ from services.util import ultimo_mes_cerrado, sumar_meses, rango_periodos, hoy
 MESES_HISTORIA = int(os.getenv("MESES_HISTORIA", "48"))
 HORIZONTE = int(os.getenv("HORIZONTE_MESES", "12"))
 MESES_ACTIVO = int(os.getenv("FORECAST_MESES_ACTIVO", "12"))   # canal sin venta del SKU en estos meses: no se pronostica
-LEAD_TIME_MESES = float(os.getenv("LEAD_TIME_MESES", "4"))
 COBERTURA_MESES = int(os.getenv("COBERTURA_MESES", "4"))       # cuantos meses de plan cubre una compra (cuatrimestre)
 ATIPICA_K = float(os.getenv("ATIPICA_K", "3"))
 ATIPICA_MONTO_MIN = float(os.getenv("ATIPICA_MONTO_MIN", "20000"))
