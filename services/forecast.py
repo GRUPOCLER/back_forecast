@@ -9,7 +9,7 @@ from models import (Venta, VentaPerdida, Atipica, ForecastCorrida, ForecastValor
 from services import motor
 from services.util import ultimo_mes_cerrado, sumar_meses, rango_periodos, hoy
 
-MESES_HISTORIA = int(os.getenv("MESES_HISTORIA", "36"))
+MESES_HISTORIA = int(os.getenv("MESES_HISTORIA", "48"))
 HORIZONTE = int(os.getenv("HORIZONTE_MESES", "12"))
 LEAD_TIME_MESES = float(os.getenv("LEAD_TIME_MESES", "4"))
 COBERTURA_MESES = int(os.getenv("COBERTURA_MESES", "4"))       # cuantos meses de plan cubre una compra (cuatrimestre)
@@ -69,11 +69,12 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
             continue
         r = motor.pronosticar(y, mes0, h)
         metodos[r["metodo"]] += 1
+        tend = r.get("tendencia_prueba")     # la tendencia que se veia al momento de la prueba (sin mirar el futuro)
         n += 1
         for i, p in enumerate(futuros):
             filas.append({"corrida_id": corrida.id, "sku": sku, "canal": canal, "periodo": p, "p10": r["p10"][i], "p50": r["p50"][i],
                           "p90": r["p90"][i], "metodo": r["metodo"], "error_prueba": r["error_prueba"], "rmse": r.get("rmse"), "clase_abc": abc.get(sku, "C"),
-                          "clase_xyz": r["xyz"]})
+                          "clase_xyz": r["xyz"], "sesgo_prueba": r.get("sesgo_prueba"), "tendencia": tend})
     from sqlalchemy import insert
     for i in range(0, len(filas), 5000):
         await db.execute(insert(ForecastValor), filas[i:i + 5000])
@@ -83,7 +84,8 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
     ya = (await db.execute(select(ForecastCorrida.id).where(and_(ForecastCorrida.ultimo_mes_cerrado == hasta, ForecastCorrida.oficial == True,  # noqa: E712
                                                                  ForecastCorrida.id != corrida.id)).limit(1))).scalar()
     corrida.oficial = ya is None
-    corrida.resumen = json.dumps({"metodos": metodos, "desde": futuros[0], "hasta": futuros[-1]}, ensure_ascii=False)
+    corrida.resumen = json.dumps({"metodos": metodos, "desde": futuros[0], "hasta": futuros[-1], "horizonte_prueba": motor.HORIZONTE_PRUEBA,
+                                  "phi": motor.PHI}, ensure_ascii=False)
     await db.commit()
     return {"corrida": corrida.id, "oficial": corrida.oficial, "series": n, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
 

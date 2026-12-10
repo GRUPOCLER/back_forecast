@@ -7,7 +7,9 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db, AsyncSessionLocal
 from models import Carga, Usuario
-from auth import captura, planeacion, lectura, bitacora
+from auth import captura, planeacion, lectura, bitacora, requiere
+
+solicita = requiere("planeacion", "compras", "director", "gerente")
 from conectores import archivo as conector_archivo
 from conectores.base import ERPS, ERPS_ARCHIVO
 from services import sincronizar, forecast
@@ -52,7 +54,7 @@ async def subir(erp: str = Form(...), corte: str = Form(...), canal_defecto: str
 
 
 @router.post("/odoo")
-async def sincronizar_odoo(meses: int = 36, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+async def sincronizar_odoo(meses: int = 48, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
     try:
         r = await sincronizar.sincronizar_odoo(db, u.usuario, meses=max(1, min(60, meses)))
     except Exception as e:
@@ -65,19 +67,30 @@ async def sincronizar_odoo(meses: int = 36, db: AsyncSession = Depends(get_db), 
 
 @router.post("/tarea-nocturna")
 async def tarea_nocturna(x_tareas_token: str = Header("")):
-    """Para un servicio cron de Railway: sincroniza Odoo (ultimos 3 meses + stock + OC + seguridad) y detecta atipicas.
+    """Compatibilidad con un cron externo. Ya no es necesario: el servidor corre la actualizacion diaria solo.
     Requiere la cabecera X-Tareas-Token igual a la variable TAREAS_TOKEN."""
     if not TAREAS_TOKEN or x_tareas_token != TAREAS_TOKEN:
         raise HTTPException(403, "Token de tarea inválido.")
+    from services import actualizacion
+    return await actualizacion.ejecutar("cron", "tarea-nocturna")
+
+
+@router.get("/actualizacion")
+async def ver_actualizacion(u: Usuario = Depends(lectura)):
+    """Estado de la actualizacion de datos: en curso, ultima, proxima automatica e historial."""
+    from services import actualizacion
+    return await actualizacion.estado()
+
+
+@router.post("/actualizar")
+async def solicitar_actualizacion(body: dict | None = None, u: Usuario = Depends(solicita)):
+    """Boton 'Solicitar actualizacion'. Responde de inmediato; la actualizacion sigue en segundo plano."""
+    from services import actualizacion
+    con_forecast = bool((body or {}).get("forecast")) and u.rol in ("admin", "planeacion")
+    r = await actualizacion.solicitar(u.usuario, con_forecast)
     async with AsyncSessionLocal() as db:
-        r = await sincronizar.sincronizar_odoo(db, "tarea-nocturna", meses=3)
-        r["atipicas"] = await forecast.detectar_atipicas(db)
-        # primeros dias del mes: si aun no hay forecast con el mes recien cerrado, se calcula y queda como oficial
-        from models import ForecastCorrida
-        from services.util import ultimo_mes_cerrado
-        if hoy().day <= 3 and not (await db.execute(select(ForecastCorrida.id).where(ForecastCorrida.ultimo_mes_cerrado == ultimo_mes_cerrado()).limit(1))).scalar():
-            r["forecast"] = await forecast.correr(db, "tarea-nocturna")
-        return r
+        await bitacora(db, u.usuario, "actualizacion", "solicitada" + (" con forecast" if con_forecast else "") + (" (ya habia una en curso)" if r["ya_en_curso"] else ""))
+    return r
 
 
 @router.get("/historial")

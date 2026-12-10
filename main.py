@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -23,7 +24,11 @@ async def lifespan(app):
     await migraciones.aplicar(engine)
     await _inicial()
     cache.precalentar(_calentar)
+    from services import actualizacion
+    actualizacion.configurar(_calentar)
+    prog = asyncio.create_task(actualizacion.programador())
     yield
+    prog.cancel()
 
 
 async def _inicial():

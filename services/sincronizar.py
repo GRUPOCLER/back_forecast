@@ -158,7 +158,7 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
     return resumen
 
 
-async def sincronizar_odoo(db: AsyncSession, usuario: str, meses: int = 36, partes=("ventas", "stock", "oc", "seguridad")) -> dict:
+async def sincronizar_odoo(db: AsyncSession, usuario: str, meses: int = 48, partes=("ventas", "stock", "oc", "seguridad")) -> dict:
     from conectores import odoo_conector as oc
     desde = hoy().replace(day=1) - timedelta(days=31 * meses)
     desde = desde.replace(day=1)

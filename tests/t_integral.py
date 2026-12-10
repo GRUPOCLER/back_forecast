@@ -5,7 +5,7 @@ from datetime import date
 BD = "/tmp/forecast_prueba.db"
 if os.path.exists(BD):
     os.remove(BD)
-os.environ.update(DATABASE_URL=f"sqlite+aiosqlite:///{BD}", JWT_SECRET="x" * 32, ADMIN_USUARIOS="admin", ADMIN_PASSWORD_INICIAL="clave-segura-1",
+os.environ.update(ACTUALIZACION_AUTOMATICA="0", DATABASE_URL=f"sqlite+aiosqlite:///{BD}", JWT_SECRET="x" * 32, ADMIN_USUARIOS="admin", ADMIN_PASSWORD_INICIAL="clave-segura-1",
                   ODOO_URL="http://odoo.test", ODOO_DB="db", ODOO_LOGIN="u@x.com", ODOO_API_KEY="k", ANTHROPIC_API_KEY="sk-prueba",
                   TAREAS_TOKEN="tok", ATIPICA_MONTO_MIN="100")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -295,7 +295,19 @@ async def main():
             t = (await c.get("/api/tablero", headers=H)).json()
             ok(t["semaforo"]["en_seguridad"] >= 1 and t["forecast"] is not None, "tablero con semaforo y forecast")
             ok((await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "malo"})).status_code == 403, "tarea nocturna protegida")
-            ok((await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "tok"})).status_code == 200, "tarea nocturna corre")
+            r = await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "tok"})
+            ok(r.status_code == 200 and r.json()["estado"] == "ok", f"tarea nocturna corre {r.json()}")
+            r = await c.post("/api/cargas/actualizar", headers=H, json={})
+            ok(r.status_code == 200 and r.json()["tarea"]["origen"] == "manual", "solicitar actualizacion responde de inmediato")
+            r2 = await c.post("/api/cargas/actualizar", headers=H, json={})
+            ok(r2.json()["ya_en_curso"], "no corre dos actualizaciones a la vez")
+            for _ in range(200):
+                e = (await c.get("/api/cargas/actualizacion", headers=H)).json()
+                if not e["en_curso"]:
+                    break
+                await asyncio.sleep(0.2)
+            ok(e["ultima"]["estado"] == "ok" and e["ultima"]["origen"] == "manual" and e["ultima"]["duracion_seg"] is not None, f"actualizacion manual termina: {e['ultima']}")
+            ok(len(e["historial"]) >= 2 and e["pasos"], "historial de actualizaciones")
             ok((await c.get("/api/cargas/plantilla", headers=H)).status_code == 200, "plantilla de carga semanal")
             ok((await c.get("/api/perdidas/semanas", headers=H)).status_code == 200, "estado de semanas de ventas perdidas")
 

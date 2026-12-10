@@ -169,6 +169,8 @@ class ForecastValor(Base):
     metodo = Column(String(40))
     error_prueba = Column(Float)                     # WAPE de la prueba contra meses pasados
     rmse = Column(Float)                             # error tipico (raiz del error cuadratico medio) de esa prueba, en piezas
+    sesgo_prueba = Column(Float)                     # (pronostico - real) / real en la prueba; positivo = de mas
+    tendencia = Column(String(10))                   # alza | estable | baja que se veia al inicio de la prueba (12 meses contra los 12 anteriores)
     clase_abc = Column(String(1))
     clase_xyz = Column(String(1))
 
@@ -278,3 +280,18 @@ class Parametro(Base):
     valor = Column(Float, nullable=False)
     actualizado_por = Column(String(80))
     actualizado_en = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class Tarea(Base):
+    """Actualizacion de datos (automatica diaria o solicitada por un usuario)."""
+    __tablename__ = "tareas"
+    id = Column(Integer, primary_key=True)
+    tipo = Column(String(30), nullable=False, default="actualizacion")
+    origen = Column(String(20), nullable=False)          # automatica | manual | cron
+    usuario = Column(String(80))
+    estado = Column(String(20), nullable=False, default="en_curso")   # en_curso | ok | error
+    paso = Column(String(120))
+    inicio = Column(DateTime, server_default=func.now())
+    fin = Column(DateTime)
+    resumen = Column(Text)
+    error = Column(Text)

@@ -177,6 +177,21 @@ async def precision(db: AsyncSession, canales=None) -> dict:
                 ForecastValor.corrida_id == vig.id).distinct())).all():
             metodos[m] += 1
         prueba = [{"canal": c, "wape": round(a / b, 4)} for c, (a, b) in acc.items() if b > 0]
+        # sesgo de la prueba segun la tendencia del producto: si los que caen salen con sesgo positivo, se compra de mas
+        tq = select(ForecastValor.canal, ForecastValor.sku, ForecastValor.tendencia, ForecastValor.sesgo_prueba, ForecastValor.error_prueba,
+                    func.sum(ForecastValor.p50)).where(ForecastValor.corrida_id == vig.id).group_by(
+            ForecastValor.canal, ForecastValor.sku, ForecastValor.tendencia, ForecastValor.sesgo_prueba, ForecastValor.error_prueba)
+        gt = defaultdict(lambda: {"series": 0, "vol": 0.0, "sesgo": 0.0, "wape": 0.0})
+        for ca, _sku, t, sg, e, vol in (await db.execute(tq)).all():
+            if (canales is not None and ca not in canales) or t is None or sg is None:
+                continue
+            g = gt[t]
+            v = float(vol or 0)
+            g["series"] += 1; g["vol"] += v; g["sesgo"] += float(sg) * v; g["wape"] += float(e or 0) * v
+        por_tendencia = [{"tendencia": t, "series": g["series"], "sesgo": round(g["sesgo"] / g["vol"], 4), "wape": round(g["wape"] / g["vol"], 4)}
+                         for t, g in sorted(gt.items(), key=lambda x: ["baja", "estable", "alza"].index(x[0]) if x[0] in ("baja", "estable", "alza") else 9) if g["vol"] > 0]
+    else:
+        por_tendencia = []
     lect = []
     if meses:
         u = meses[-1]
@@ -201,8 +216,16 @@ async def precision(db: AsyncSession, canales=None) -> dict:
     if prueba:
         tot = sum(x["wape"] for x in prueba) / len(prueba)
         lect.append(f"En la prueba contra meses pasados, el error promedio por canal es de {tot * 100:.0f} %. Abajo de 30 % es bueno para refacciones; arriba de 50 % conviene apoyarse más en el criterio comercial.")
+    nombres_t = {"baja": "a la baja", "estable": "estables", "alza": "al alza"}
+    for g in por_tendencia:
+        if abs(g["sesgo"]) >= 0.10:
+            lect.append(f"En los productos {nombres_t.get(g['tendencia'], g['tendencia'])} el forecast sale {abs(g['sesgo']) * 100:.0f} % "
+                        f"{'arriba' if g['sesgo'] > 0 else 'abajo'} de lo real en la prueba a 12 meses: "
+                        + ("se estaría comprando de más." if g["sesgo"] > 0 else "podría faltar producto."))
+    if por_tendencia and all(abs(g["sesgo"]) < 0.10 for g in por_tendencia):
+        lect.append("El forecast no está cargado ni hacia arriba ni hacia abajo según la tendencia de los productos (sesgo menor a 10 % en los tres grupos).")
     return {"meses": meses, "por_canal": sorted(canal_out, key=lambda x: -x["real"]), "prueba": sorted(prueba, key=lambda x: x["wape"]),
-            "metodos": dict(metodos) if vig else {}, "lecturas": lect}
+            "por_tendencia": por_tendencia, "metodos": dict(metodos) if vig else {}, "lecturas": lect}
 
 
 async def inventario(db: AsyncSession) -> dict:

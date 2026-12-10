@@ -54,7 +54,7 @@ async def serie(sku: str, canal: str = "", db: AsyncSession = Depends(get_db), u
     """Historia mensual (24 meses) + plan para un SKU, de un canal o de todos los permitidos."""
     if canal and not puede_canal(u, canal):
         raise HTTPException(403, "No tienes acceso a ese canal.")
-    periodos, series, _ = await forecast.historia(db, meses=36, sku=sku, canal=canal or None)
+    periodos, series, _ = await forecast.historia(db, meses=forecast.MESES_HISTORIA, sku=sku, canal=canal or None)
     permitidos = canales_de(u)
     hist = [0.0] * len(periodos)
     for (s, c), y in series.items():

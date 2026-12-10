@@ -139,7 +139,7 @@ async def ejecutar(nombre: str, args: dict, db: AsyncSession, u: Usuario) -> dic
             filas = [f for f in filas if f["politica"]["estado"] == args["estado"]]
         return {"cortes_stock": r["cortes_stock"], "filas": filas[:max(1, min(50, int(args.get("limite") or 20)))]}
     if nombre == "explicar_producto":
-        periodos, series, _ = await forecast.historia(db, meses=36, sku=sku, canal=canal)
+        periodos, series, _ = await forecast.historia(db, meses=forecast.MESES_HISTORIA, sku=sku, canal=canal)
         permitidos = canales_de(u)
         hist = [0.0] * len(periodos)
         for (_s, c), y in series.items():

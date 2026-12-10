@@ -5,6 +5,8 @@ from sqlalchemy import inspect, text
 COLUMNAS = [
     ("forecast_corridas", "oficial", "BOOLEAN DEFAULT FALSE"),
     ("forecast_valores", "rmse", "FLOAT"),
+    ("forecast_valores", "sesgo_prueba", "FLOAT"),
+    ("forecast_valores", "tendencia", "VARCHAR(10)"),
     ("productos", "lead_time_odoo", "FLOAT"),
     ("productos", "moq", "FLOAT"),
     ("productos", "moq_odoo", "FLOAT"),

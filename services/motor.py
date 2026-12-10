@@ -2,14 +2,16 @@
 
 Por cada serie se prueban varios metodos dejando fuera los ultimos meses (prueba contra meses pasados);
 gana el de menor error y se vuelve a ajustar con toda la historia. Metodos:
-  promedio_movil, suavizado (SES), tendencia (Holt amortiguado), estacional (SES x indices mensuales),
+  promedio_movil, suavizado (SES), tendencia (Holt amortiguado), estacional (tendencia amortiguada x indices mensuales; Canela et al., cap. 10),
   holt_winters (tendencia + temporada que se actualizan cada mes; Canela et al., cap. 13),
   repetir_anio (mismo mes del anio anterior), intermitente (TSB, para demanda con muchos meses en cero).
 """
 import math
+import os
 import numpy as np
 
 Z90 = 1.2816
+PHI = float(os.getenv("FORECAST_PHI", "0.98"))   # freno de la tendencia por mes (1 = sin freno). 0.98: a 12 meses conserva ~87 % del cambio
 
 
 def _ses(y, a):
@@ -35,7 +37,8 @@ def f_ses(y, h):
     return np.full(h, float(mejor))
 
 
-def f_holt(y, h, phi=0.9):
+def f_holt(y, h, phi=None):
+    phi = PHI if phi is None else phi
     mejor, err = None, math.inf
     for a in (0.2, 0.4, 0.6):
         for b in (0.05, 0.1, 0.2):
@@ -57,23 +60,43 @@ def f_holt(y, h, phi=0.9):
     return np.maximum(np.array(out), 0)
 
 
+ENCOGER = float(os.getenv("FORECAST_ENCOGER_TEMPORADA", "0.15"))   # cuanto se acercan los factores a 1 por precaucion
+
+
 def _indices(y, mes0):
-    """Indices estacionales por mes calendario (promedio del mes / promedio general), suavizados hacia 1."""
+    """Indices estacionales por mes calendario, suavizados hacia 1 (ENCOGER). Cada mes se compara contra el
+    promedio movil centrado de 12 meses (sin tendencia), no contra el promedio general: asi un producto que
+    crece no parece tener 'temporada alta' en los meses recientes."""
+    y = np.asarray(y, dtype=float)
+    n = len(y)
+    if n >= 24:
+        idx = np.ones(12)
+        razones = {m: [] for m in range(12)}
+        for i in range(6, n - 6):
+            centro = (0.5 * y[i - 6] + y[i - 5:i + 6].sum() + 0.5 * y[i + 6]) / 12
+            if centro > 0:
+                razones[(mes0 + i) % 12].append(y[i] / centro)
+        for m, r in razones.items():
+            if r:
+                idx[m] = (1 - ENCOGER) * float(np.mean(r)) + ENCOGER
+        idx = np.clip(idx, 0.05, 6.0)
+        return idx / np.mean(idx)
     media = np.mean(y) or 1.0
     idx = np.ones(12)
     for m in range(12):
         vals = [y[i] for i in range(len(y)) if (mes0 + i) % 12 == m]
         if vals:
-            idx[m] = 0.7 * (np.mean(vals) / media) + 0.3
+            idx[m] = (1 - ENCOGER) * (np.mean(vals) / media) + ENCOGER
     return idx / np.mean(idx)
 
 
 def f_estacional(y, h, mes0=0):
+    """Descomposicion clasica: se quita la temporada, se proyecta la tendencia (amortiguada) y se vuelve a poner."""
     idx = _indices(y, mes0)
     des = np.array([y[i] / idx[(mes0 + i) % 12] for i in range(len(y))])
-    nivel = f_ses(des, 1)[0]
     n = len(y)
-    return np.array([nivel * idx[(mes0 + n + k) % 12] for k in range(h)])
+    base = f_holt(des, h) if n >= 8 else np.full(h, f_ses(des, 1)[0])
+    return np.maximum(np.array([base[k] * idx[(mes0 + n + k) % 12] for k in range(h)]), 0)
 
 
 def _hw_inicio(y, mes0):
@@ -90,10 +113,11 @@ def _hw_inicio(y, mes0):
     return nivel, pend, fac / np.mean(fac)
 
 
-def ajustar_hw(y, mes0, phi=0.9, rejilla=((0.2, 0.05, 0.1), (0.4, 0.15, 0.1), (0.2, 0.05, 0.3), (0.5, 0.1, 0.2))):
+def ajustar_hw(y, mes0, phi=None, rejilla=((0.2, 0.05, 0.1), (0.4, 0.15, 0.1), (0.2, 0.05, 0.3), (0.5, 0.1, 0.2))):
     """Holt-Winters multiplicativo con pendiente amortiguada (phi). Prueba una rejilla corta de
     (alfa, beta, gamma) y se queda con la de menor error absoluto un paso adelante.
     Devuelve (nivel, pendiente, factores[12 por mes calendario], parametros) o None."""
+    phi = PHI if phi is None else phi
     y = np.asarray(y, dtype=float)
     if len(y) < 24:
         return None
@@ -118,7 +142,8 @@ def ajustar_hw(y, mes0, phi=0.9, rejilla=((0.2, 0.05, 0.1), (0.4, 0.15, 0.1), (0
     return mejor[1], mejor[2], mejor[3], {"alfa": mejor[4][0], "beta": mejor[4][1], "gamma": mejor[4][2], "phi": phi}
 
 
-def f_holt_winters(y, h, mes0=0, phi=0.9):
+def f_holt_winters(y, h, mes0=0, phi=None):
+    phi = PHI if phi is None else phi
     r = ajustar_hw(recortar_picos(y)[0], mes0, phi)
     if r is None:
         return f_estacional(y, h, mes0)
@@ -144,10 +169,11 @@ def recortar_picos(y, k=4.0):
     return np.minimum(y, lim), idx
 
 
-def descomponer(y, mes0, h=12, phi=0.9):
+def descomponer(y, mes0, h=12, phi=None):
     """Explicacion para el usuario: tendencia (nivel sin temporada) x factor del mes = pronostico.
     Con 24 meses o mas usa Holt-Winters; con menos, solo tendencia (factores = 1).
     Los meses extremos se topan antes de leer la temporada y se informan en 'picos' (indice en la serie original)."""
+    phi = PHI if phi is None else phi
     y = np.asarray([max(0.0, float(v)) for v in y], dtype=float)
     inicio = int(np.argmax(y > 0)) if (y > 0).any() else len(y)
     mes0 = (mes0 + inicio) % 12
@@ -227,41 +253,58 @@ def wape(real, pred):
     return float(np.abs(real - pred).sum() / s) if s > 0 else float(np.abs(real - pred).sum() > 0)
 
 
-SENCILLEZ = {"promedio_movil": 0, "suavizado": 1, "intermitente": 1, "repetir_anio": 2, "tendencia": 3, "estacional": 4, "holt_winters": 5}
-HORIZONTE_PRUEBA = 3      # se evalua que tan bien pronostica los siguientes 3 meses
+SENCILLEZ = {"promedio_movil": 0, "suavizado": 1, "intermitente": 1, "repetir_anio": 2, "tendencia": 3, "estacional": 4, "holt_winters": 4}
+HORIZONTE_PRUEBA = int(os.getenv("FORECAST_HORIZONTE_PRUEBA", "12"))  # se califica el pronostico de los siguientes 12 meses (lo que importa para comprar)
+PASO_CORTES = 3           # los cortes se separan 3 meses
 CORTES = 4                # en hasta 4 momentos distintos del pasado
-TOLERANCIA = 0.05         # si un metodo mas sencillo falla a lo mas 5 % mas que el mejor, se prefiere el sencillo
+MIN_ENTRENAMIENTO = 24    # meses minimos para ajustar en cada corte (con menos, la temporada no se puede probar)
+TOLERANCIA = 0.03         # si un metodo mas sencillo falla a lo mas 3 % mas que el mejor, se prefiere el sencillo
 
 
 def validar(y, mes0, metodos):
     """Validacion con varios cortes (rolling origin): se 'regresa en el tiempo' a varios meses, se pronostica
     lo que seguia y se compara contra lo que realmente paso. Devuelve {metodo: (wape, errores, reales)}."""
     n = len(y)
-    hv = HORIZONTE_PRUEBA
-    cortes = [n - hv * k for k in range(1, CORTES + 1) if n - hv * k >= max(6, hv * 2)]
-    if not cortes:
-        cortes = [max(3, n - max(2, n // 4))]
+    cortes, hv = plan_cortes(n)
     out = {}
     for nombre, f in metodos.items():
-        errores, reales = [], []
+        errores, reales, distancia = [], [], []
         try:
             for c in cortes:
                 h = min(hv, n - c)
                 pred = np.maximum(f(y[:c], h, mes0), 0)
                 errores.extend((y[c:c + h] - pred).tolist())
                 reales.extend(y[c:c + h].tolist())
+                distancia.extend(range(1, h + 1))
         except Exception:
             continue
         r = np.asarray(reales)
         e = np.asarray(errores)
         w = float(np.abs(e).sum() / r.sum()) if r.sum() > 0 else float(np.abs(e).sum() > 0)
-        out[nombre] = (w, e, r)
+        out[nombre] = (w, e, r, np.asarray(distancia))
     return out
+
+
+def plan_cortes(n):
+    """Cortes de la prueba. Con historia suficiente: 12 meses adelante, hasta 4 cortes separados 3 meses,
+    cada uno con 24 meses o mas para ajustar. Con poca historia el horizonte se acorta (minimo 3 meses)."""
+    hv = HORIZONTE_PRUEBA
+    minimo = MIN_ENTRENAMIENTO
+    while hv > 3 and n - hv < minimo:
+        if minimo > 12:
+            minimo = 12
+        else:
+            hv -= 3
+    cortes = [n - hv - PASO_CORTES * j for j in range(CORTES) if n - hv - PASO_CORTES * j >= minimo]
+    if not cortes:
+        hv = max(1, min(3, n // 4))
+        cortes = [max(3, n - hv)]
+    return cortes, hv
 
 
 def _elegir(res):
     mejor = min(v[0] for v in res.values())
-    aceptables = [k for k, v in res.items() if v[0] <= mejor * (1 + TOLERANCIA) + 0.01]
+    aceptables = [k for k, v in res.items() if v[0] <= mejor * (1 + TOLERANCIA) + 0.005]
     return min(aceptables, key=lambda k: (SENCILLEZ.get(k, 9), res[k][0]))
 
 
@@ -283,7 +326,8 @@ def pronosticar(y, mes0: int, h: int = 12) -> dict:
                 "nota": "Menos de 4 meses de historia: se usa el promedio. Revisar con el canal."}
     res = validar(y, mes0, candidatos(y, mes0))
     nombre = _elegir(res)
-    err, e, _ = res[nombre]
+    err, e, _, dist = res[nombre]
+    _, hv = plan_cortes(len(y))
     f = candidatos(y, mes0)[nombre]
     p50 = np.maximum(f(y, h, mes0), 0)
     # rango a partir de los errores observados; con pocos errores se usa una aproximacion normal
@@ -293,13 +337,42 @@ def pronosticar(y, mes0: int, h: int = 12) -> dict:
         sigma = float(np.sqrt(np.mean(e ** 2))) if len(e) else float(np.std(y))
         bajo, alto = -Z90 * sigma, Z90 * sigma
     bajo, alto = min(bajo, 0.0), max(alto, 0.0)
-    # la incertidumbre crece con la distancia: el mes 1 usa el error tal cual; el mes 12 ~1.7 veces
-    escala = np.array([math.sqrt(1 + (k) / 4) / math.sqrt(1 + (HORIZONTE_PRUEBA - 1) / 8) for k in range(h)])
+    # los errores mezclan distancias de 1 a hv meses; la incertidumbre crece con la distancia
+    escala = np.array([math.sqrt(1 + k / 4) / math.sqrt(1 + (hv - 1) / 8) for k in range(h)])
     p10 = np.maximum(p50 + bajo * escala, 0)
     p90 = p50 + alto * escala
     return {"metodo": nombre, "p10": [round(float(v), 2) for v in p10], "p50": [round(float(v), 2) for v in p50],
-            "p90": [round(float(v), 2) for v in p90], "error_prueba": round(err, 4), "rmse": round(float(np.sqrt(np.mean(e ** 2))), 3) if len(e) else None, "xyz": xyz, "nota": "",
+            "p90": [round(float(v), 2) for v in p90], "error_prueba": round(err, 4), "sesgo_prueba": sesgo(e, res[nombre][2]), "horizonte_prueba": hv,
+            "tendencia_prueba": tendencia_historica(y[:plan_cortes(len(y))[0][0]]) if len(y) >= 24 else None, "rmse": _rmse_corto(e, dist), "xyz": xyz, "nota": "",
             "cortes": len(e)}
+
+
+def _rmse_corto(e, dist):
+    """Error tipico de los primeros 3 meses de cada corte: es el que corresponde a un mes de variacion
+    (lo usa el stock de seguridad). Los errores a 12 meses incluyen el desvio acumulado de la tendencia."""
+    if not len(e):
+        return None
+    c = e[dist <= 3] if len(dist) == len(e) and (dist <= 3).any() else e
+    return round(float(np.sqrt(np.mean(c ** 2))), 3)
+
+
+def sesgo(e, r):
+    """Sesgo de la prueba: (pronostico - real) / real. Positivo = pronostica de mas."""
+    s = float(np.sum(r))
+    return round(float(-np.sum(e) / s), 4) if s > 0 else None
+
+
+def tendencia_historica(y, umbral=0.10):
+    """Lectura simple para reportes: ultimos 12 meses contra los 12 anteriores (quita la temporada al comparar
+    anios completos). 'baja' si cayo mas de 10 %, 'alza' si subio mas de 10 %, si no 'estable'."""
+    y = np.asarray(y, dtype=float)
+    if len(y) < 24:
+        return None
+    a, b = float(y[-24:-12].sum()), float(y[-12:].sum())
+    if a <= 0:
+        return "alza" if b > 0 else None
+    c = b / a - 1
+    return "baja" if c < -umbral else "alza" if c > umbral else "estable"
 
 
 def clasificar_abc(montos: dict) -> dict:
