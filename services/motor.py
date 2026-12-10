@@ -72,14 +72,15 @@ def _indices(y, mes0):
     if n >= 24:
         idx = np.ones(12)
         razones = {m: [] for m in range(12)}
+        piso = max(1e-9, 0.1 * float(np.mean(y)))
         for i in range(6, n - 6):
             centro = (0.5 * y[i - 6] + y[i - 5:i + 6].sum() + 0.5 * y[i + 6]) / 12
-            if centro > 0:
+            if centro > piso:
                 razones[(mes0 + i) % 12].append(y[i] / centro)
         for m, r in razones.items():
             if r:
-                idx[m] = (1 - ENCOGER) * float(np.mean(r)) + ENCOGER
-        idx = np.clip(idx, 0.05, 6.0)
+                idx[m] = (1 - ENCOGER) * float(np.median(r) if len(r) >= 3 else np.mean(r)) + ENCOGER
+        idx = np.clip(idx, 0.1, 4.0)
         return idx / np.mean(idx)
     media = np.mean(y) or 1.0
     idx = np.ones(12)
@@ -92,6 +93,7 @@ def _indices(y, mes0):
 
 def f_estacional(y, h, mes0=0):
     """Descomposicion clasica: se quita la temporada, se proyecta la tendencia (amortiguada) y se vuelve a poner."""
+    y = recortar_no_repetidos(y)
     idx = _indices(y, mes0)
     des = np.array([y[i] / idx[(mes0 + i) % 12] for i in range(len(y))])
     n = len(y)
@@ -144,7 +146,7 @@ def ajustar_hw(y, mes0, phi=None, rejilla=((0.2, 0.05, 0.1), (0.4, 0.15, 0.1), (
 
 def f_holt_winters(y, h, mes0=0, phi=None):
     phi = PHI if phi is None else phi
-    r = ajustar_hw(recortar_picos(y)[0], mes0, phi)
+    r = ajustar_hw(recortar_no_repetidos(y), mes0, phi)
     if r is None:
         return f_estacional(y, h, mes0)
     nivel, pend, fac, _ = r
@@ -167,6 +169,22 @@ def recortar_picos(y, k=4.0):
     lim = med + k * max(float(np.median(np.abs(nz - med))) * 1.4826, 0.25 * med, 1.0)
     idx = [int(i) for i in np.where(y > lim)[0]]
     return np.minimum(y, lim), idx
+
+
+def recortar_no_repetidos(y, k=4.0):
+    """Como recortar_picos, pero respeta los picos que se repiten en el mismo mes de otro anio (temporada real).
+    Un pedido extraordinario que ocurrio una sola vez no debe repetirse en el pronostico del anio siguiente."""
+    y = np.asarray(y, dtype=float)
+    topada, idx = recortar_picos(y, k)
+    if not idx:
+        return y
+    lim = float(topada[idx[0]])
+    out = y.copy()
+    for i in idx:
+        otros = [j for j in range(i % 12, len(y), 12) if j != i]
+        if not any(y[j] > lim * 0.6 for j in otros):
+            out[i] = lim
+    return out
 
 
 def descomponer(y, mes0, h=12, phi=None):
@@ -203,6 +221,7 @@ def descomponer(y, mes0, h=12, phi=None):
 
 
 def f_repetir_anio(y, h, mes0=0):
+    y = recortar_no_repetidos(y)
     n = len(y)
     return np.array([y[n - 12 + (k % 12)] for k in range(h)], dtype=float)
 
@@ -237,10 +256,13 @@ def candidatos(y, mes0):
     c = {"promedio_movil": lambda t, h, m: f_promedio_movil(t, h), "suavizado": lambda t, h, m: f_ses(t, h)}
     if n >= 8:
         c["tendencia"] = lambda t, h, m: f_holt(t, h)
-    if n >= 24:
+    # temporada solo con venta regular: en demanda intermitente (30 % o mas de meses en cero) los factores
+    # por mes salen de unos cuantos pedidos sueltos y el pronostico se dispara
+    cv = float(np.std(y) / np.mean(y)) if np.mean(y) > 0 else 9.0
+    if n >= 24 and ceros < 0.3 and cv < 1.0:        # serie erratica (clase Z): la "temporada" seria ruido
         c["estacional"] = lambda t, h, m: f_estacional(t, h, m)
         c["repetir_anio"] = lambda t, h, m: f_repetir_anio(t, h, m)
-        if ceros < 0.3 and float(np.mean(y)) >= 3:      # con muy poca venta la temporada es puro ruido
+        if float(np.mean(y)) >= 3:      # con muy poca venta la temporada es puro ruido
             c["holt_winters"] = lambda t, h, m: f_holt_winters(t, h, m)
     if ceros >= 0.3:
         c["intermitente"] = lambda t, h, m: f_intermitente(t, h)
@@ -273,6 +295,9 @@ def validar(y, mes0, metodos):
             for c in cortes:
                 h = min(hv, n - c)
                 pred = np.maximum(f(y[:c], h, mes0), 0)
+                techo = 1.5 * float(np.max(recortar_no_repetidos(y[:c])[-24:]))
+                if techo > 0:
+                    pred = np.minimum(pred, techo)      # el mismo techo que el pronostico final
                 errores.extend((y[c:c + h] - pred).tolist())
                 reales.extend(y[c:c + h].tolist())
                 distancia.extend(range(1, h + 1))
@@ -330,6 +355,10 @@ def pronosticar(y, mes0: int, h: int = 12) -> dict:
     _, hv = plan_cortes(len(y))
     f = candidatos(y, mes0)[nombre]
     p50 = np.maximum(f(y, h, mes0), 0)
+    # techo de cordura: ningun mes del pronostico arriba de 1.5 veces el mayor mes de los ultimos 24 (sin picos unicos)
+    techo = 1.5 * float(np.max(recortar_no_repetidos(y)[-24:])) if len(y) else 0.0
+    if techo > 0:
+        p50 = np.minimum(p50, techo)
     # rango a partir de los errores observados; con pocos errores se usa una aproximacion normal
     if len(e) >= 8:
         bajo, alto = float(np.quantile(e, 0.1)), float(np.quantile(e, 0.9))

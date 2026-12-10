@@ -11,6 +11,7 @@ from services.util import ultimo_mes_cerrado, sumar_meses, rango_periodos, hoy
 
 MESES_HISTORIA = int(os.getenv("MESES_HISTORIA", "48"))
 HORIZONTE = int(os.getenv("HORIZONTE_MESES", "12"))
+MESES_ACTIVO = int(os.getenv("FORECAST_MESES_ACTIVO", "12"))   # canal sin venta del SKU en estos meses: no se pronostica
 LEAD_TIME_MESES = float(os.getenv("LEAD_TIME_MESES", "4"))
 COBERTURA_MESES = int(os.getenv("COBERTURA_MESES", "4"))       # cuantos meses de plan cubre una compra (cuatrimestre)
 ATIPICA_K = float(os.getenv("ATIPICA_K", "3"))
@@ -64,10 +65,16 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
     db.add(corrida)
     await db.flush()
     filas, metodos, n = [], defaultdict(int), 0
+    omitidas = 0
     for (sku, canal), y in series.items():
-        if sum(y[-24:]) <= 0:
+        # canales que no venden el producto (o dejaron de venderlo): no se genera un estadistico en cero
+        if sum(y[-MESES_ACTIVO:]) <= 0:
+            omitidas += 1
             continue
         r = motor.pronosticar(y, mes0, h)
+        if sum(r["p50"]) < 0.5:          # pronostico que redondea a cero en todo el anio
+            omitidas += 1
+            continue
         metodos[r["metodo"]] += 1
         tend = r.get("tendencia_prueba")     # la tendencia que se veia al momento de la prueba (sin mirar el futuro)
         n += 1
@@ -85,10 +92,11 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
                                                                  ForecastCorrida.id != corrida.id)).limit(1))).scalar()
     corrida.oficial = ya is None
     corrida.resumen = json.dumps({"metodos": metodos, "desde": futuros[0], "hasta": futuros[-1], "horizonte_prueba": motor.HORIZONTE_PRUEBA,
+                                  "omitidas_sin_venta": omitidas,
                                   "phi": motor.PHI}, ensure_ascii=False)
     await db.commit()
     await depurar(db)
-    return {"corrida": corrida.id, "oficial": corrida.oficial, "series": n, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
+    return {"corrida": corrida.id, "oficial": corrida.oficial, "series": n, "omitidas_sin_venta": omitidas, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
 
 
 CONSERVAR_TRABAJO = int(os.getenv("FORECAST_VERSIONES_TRABAJO", "3"))
@@ -385,3 +393,84 @@ def explicar(hist: list, mes0: int, periodos: list | None = None) -> dict | None
         lect.append("Todavía no hay dos años de ventas regulares, así que no se calcula temporada: el pronóstico solo sigue la tendencia.")
     d["lecturas"] = lect
     return d
+
+
+
+async def vista_general(db, canales: set | None = None) -> dict:
+    """Sumatoria del forecast (plan con ajustes aprobados) por mes: total y por canal, en piezas y en pesos, contra
+    lo vendido los ultimos 12 meses. Pesos = piezas x precio real de venta (venta/piezas de 12 meses; si no hay, lista)."""
+    c = await corrida_vigente(db)
+    if not c:
+        return {"corrida": None, "periodos": [], "canales": [], "lecturas": ["Aún no hay forecast calculado."]}
+    desde = sumar_meses(c.ultimo_mes_cerrado, 1)
+    periodos = [sumar_meses(desde, k) for k in range(12)]
+    filas = (await plan(db, canales=canales, desde=periodos[0], hasta=periodos[-1], limite=500000))["filas"]
+    from services import margen, cache
+    mg = (await cache.memo("margen", lambda: margen.calcular(db)))["skus"]
+    lista = {p.sku: float(p.precio or 0) for p in (await db.execute(select(Producto.sku, Producto.precio))).all()}
+    precio = lambda s_: (mg[s_]["venta"] / mg[s_]["piezas"]) if s_ in mg and mg[s_].get("piezas") else lista.get(s_, 0.0)
+    por = defaultdict(lambda: {"meses": defaultdict(float), "monto_meses": defaultdict(float), "p10": defaultdict(float), "p90": defaultdict(float), "skus": set()})
+    for f in filas:
+        v = float(f["plan"] or 0)
+        x = por[f["canal"]]
+        x["meses"][f["periodo"]] += v
+        x["monto_meses"][f["periodo"]] += v * precio(f["sku"])
+        x["p10"][f["periodo"]] += float(f["p10"] or 0)
+        x["p90"][f["periodo"]] += float(f["p90"] or 0)
+        x["skus"].add(f["sku"])
+    # lo vendido en los 12 meses cerrados, mismos canales
+    ini = sumar_meses(c.ultimo_mes_cerrado, -11)
+    q = select(Venta.canal, Venta.periodo, func.sum(Venta.cantidad), func.sum(Venta.monto)).where(
+        and_(Venta.periodo >= ini, Venta.periodo <= c.ultimo_mes_cerrado)).group_by(Venta.canal, Venta.periodo)
+    real = defaultdict(lambda: {"piezas": 0.0, "monto": 0.0, "meses": defaultdict(float)})
+    for ca, per, q_, m_ in (await db.execute(q)).all():
+        if canales is not None and ca not in canales:
+            continue
+        real[ca]["piezas"] += float(q_ or 0)
+        real[ca]["monto"] += float(m_ or 0)
+        real[ca]["meses"][per] += float(q_ or 0)
+    out = []
+    for ca, x in por.items():
+        tot = sum(x["meses"].values())
+        r = real.get(ca, {"piezas": 0.0, "monto": 0.0})
+        out.append({"canal": ca, "skus": len(x["skus"]), "meses": {p: round(x["meses"].get(p, 0.0), 1) for p in periodos},
+                    "monto_meses": {p: round(x["monto_meses"].get(p, 0.0), 2) for p in periodos},
+                    "total": round(tot, 1), "monto": round(sum(x["monto_meses"].values()), 2),
+                    "real_12m": round(r["piezas"], 1), "monto_real_12m": round(r["monto"], 2),
+                    "variacion": round(tot / r["piezas"] - 1, 4) if r["piezas"] > 0 else None})
+    out.sort(key=lambda z: -z["monto"])
+    total = {"meses": {p: round(sum(z["meses"][p] for z in out), 1) for p in periodos},
+             "monto_meses": {p: round(sum(z["monto_meses"][p] for z in out), 2) for p in periodos},
+             "p10": {p: round(sum(x["p10"].get(p, 0.0) for x in por.values()), 1) for p in periodos},
+             "p90": {p: round(sum(x["p90"].get(p, 0.0) for x in por.values()), 1) for p in periodos}}
+    total["total"] = round(sum(total["meses"].values()), 1)
+    total["monto"] = round(sum(total["monto_meses"].values()), 2)
+    total["real_12m"] = round(sum(z["real_12m"] for z in out), 1)
+    total["monto_real_12m"] = round(sum(z["monto_real_12m"] for z in out), 2)
+    total["variacion"] = round(total["total"] / total["real_12m"] - 1, 4) if total["real_12m"] else None
+    total["skus"] = len({s_ for x in por.values() for s_ in x["skus"]})
+    historia = {ca: {p: round(v, 1) for p, v in real[ca]["meses"].items()} for ca in real}
+    lect = []
+    if total["variacion"] is not None:
+        v = total["variacion"]
+        lect.append(f"Para los próximos 12 meses se esperan {total['total']:,.0f} piezas (${total['monto']:,.0f}), "
+                    + ("prácticamente lo mismo que" if abs(v) < 0.01 else f"{abs(v) * 100:.0f} % {'más' if v > 0 else 'menos'} que")
+                    + " lo vendido en los últimos 12 meses.")
+    sube = [z for z in out if z["variacion"] is not None and z["variacion"] >= 0.10 and z["canal"] != "SIN CANAL"]
+    baja = [z for z in out if z["variacion"] is not None and z["variacion"] <= -0.10 and z["canal"] != "SIN CANAL"]
+    sc = next((z for z in out if z["canal"] == "SIN CANAL"), None)
+    if sc and total["total"]:
+        lect.append(f"{sc['total'] / total['total'] * 100:.0f} % del plan ({sc['total']:,.0f} piezas) está en SIN CANAL: asigna sus vendedores o equipos en Administración para repartirlo.")
+    if sube:
+        lect.append("Crecen más de 10 %: " + ", ".join(f"{z['canal']} ({z['variacion'] * 100:+.0f} %)" for z in sube[:4]) + ".")
+    if baja:
+        lect.append("Bajan más de 10 %: " + ", ".join(f"{z['canal']} ({z['variacion'] * 100:+.0f} %)" for z in baja[:4]) + ". Conviene confirmarlo con el gerente del canal.")
+    if out:
+        pico = max(periodos, key=lambda p: total["meses"][p])
+        valle = min(periodos, key=lambda p: total["meses"][p])
+        lect.append(f"El mes más fuerte del plan es {MESES_NOMBRE[int(pico[5:7]) - 1]} y el más flojo {MESES_NOMBRE[int(valle[5:7]) - 1]}.")
+    resumen = json.loads(c.resumen or "{}")
+    if resumen.get("omitidas_sin_venta"):
+        lect.append(f"Se omitieron {resumen['omitidas_sin_venta']:,} combinaciones de producto y canal que no vendieron en {MESES_ACTIVO} meses: no se pronostican en cero.")
+    return {"corrida": {"id": c.id, "ultimo_mes_cerrado": c.ultimo_mes_cerrado, "oficial": bool(c.oficial)}, "periodos": periodos,
+            "total": total, "canales": out, "historia": historia, "lecturas": lect}

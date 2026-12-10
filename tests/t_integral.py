@@ -264,6 +264,14 @@ async def main():
             ok(pol3["compra_sugerida"] == 0 or (pol3["compra_sugerida"] >= 40 and pol3["compra_sugerida"] % 10 == 0), f"compra respeta MOQ y multiplo: {pol3['compra_sugerida']}")
             sd = (await c.get("/api/forecast/serie?sku=SEM-100", headers=H)).json()
             ex = sd.get("explicacion")
+            vg = (await c.get("/api/forecast/general", headers=H)).json()
+            ok(len(vg["periodos"]) == 12 and vg["canales"] and abs(vg["total"]["total"] - sum(x["total"] for x in vg["canales"])) < 1
+               and vg["total"]["monto"] > 0 and vg["lecturas"], f"vista general del forecast: total {vg['total']['total']}")
+            ss = (await c.get("/api/forecast/series?vista=sku", headers=H)).json()
+            sc = (await c.get("/api/forecast/series?vista=canal&por_pagina=200", headers=H)).json()
+            sem = next(x for x in ss["series"] if x["sku"] == "SEM-100")
+            ok(abs(sem["total"] - sum(x["total"] for x in sc["series"] if x["sku"] == "SEM-100")) < 0.5 and sem["canal"] is None, "vista por SKU suma sus canales")
+            ok(all(x["total"] >= 0.5 for x in sc["series"]), "no se muestran series en cero")
             ca = (await c.get("/api/reportes/clientes-atipicos?meses=3", headers=H)).json()
             ok(ca["total_pedidos"] >= 1 and ca["pedidos"][0]["sku"] == "SEM-100" and ca["pedidos"][0]["vendedor"] == "Vendedor B",
                f"pedido atipico con cliente y vendedor: {ca['pedidos'][:1]}")
