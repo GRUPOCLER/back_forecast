@@ -1,7 +1,7 @@
 """Politica 12 (eventos extraordinarios avisados por los canales) y ventas atipicas detectadas por el sistema."""
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import Evento, Atipica, Usuario, VentaPerdida, Producto, Canal
@@ -65,19 +65,28 @@ async def cerrar(eid: int, db: AsyncSession = Depends(get_db), u: Usuario = Depe
 
 def ser_a(a: Atipica) -> dict:
     return {"id": a.id, "sku": a.sku, "canal": a.canal, "periodo": a.periodo, "cantidad": a.cantidad, "esperado": a.esperado,
-            "umbral": a.umbral, "monto": a.monto, "direccion": a.direccion, "notificada": a.notificada, "estado": a.estado,
+            "umbral": a.umbral, "monto": a.monto, "direccion": a.direccion, "impacto": a.impacto, "notificada": a.notificada, "estado": a.estado,
             "clasificacion": a.clasificacion, "efecto": a.efecto, "nota": a.nota, "revisado_por": a.revisado_por}
 
 
 @router.get("/atipicas")
-async def atipicas(estado: str = "pendiente", db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+async def atipicas(estado: str = "pendiente", direccion: str = "", db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """direccion: alta (ventas muy altas) | baja (caidas, posible falta de existencias) | vacio = todas.
+    Las caidas traen la evidencia de existencias del mes (fotos diarias de inventario)."""
     q = select(Atipica)
     if estado:
         q = q.where(Atipica.estado == estado)
+    if direccion in ("alta", "baja"):
+        q = q.where(Atipica.direccion == direccion)
     permitidos = canales_de(u)
     if permitidos is not None:
         q = q.where(Atipica.canal.in_(list(permitidos)))
-    return [ser_a(a) for a in (await db.execute(q.order_by(Atipica.periodo.desc(), Atipica.monto.desc()).limit(500))).scalars()]
+    filas = [ser_a(a) for a in (await db.execute(q.order_by(Atipica.periodo.desc(), func.coalesce(Atipica.impacto, Atipica.monto).desc()).limit(500))).scalars()]
+    ev = await forecast.existencia_en_mes(db, [(f["sku"], f["periodo"]) for f in filas if f["direccion"] == "baja"])
+    for f in filas:
+        if f["direccion"] == "baja":
+            f["existencia"] = ev.get((f["sku"], f["periodo"]))
+    return filas
 
 
 @router.get("/atipicas/{aid}/clientes")

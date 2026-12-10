@@ -1,7 +1,7 @@
 """Forecast, plan de demanda, requerimiento de compra y deteccion de ventas atipicas (sobre la base de datos)."""
 import json, math, os
 from collections import defaultdict
-from datetime import timedelta
+from datetime import date, timedelta
 from sqlalchemy import select, func, update, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from models import (Venta, VentaPerdida, Atipica, ForecastCorrida, ForecastValor, Ajuste, StockFoto, StockSeguridad,
@@ -14,7 +14,11 @@ HORIZONTE = int(os.getenv("HORIZONTE_MESES", "12"))
 MESES_ACTIVO = int(os.getenv("FORECAST_MESES_ACTIVO", "12"))   # canal sin venta del SKU en estos meses: no se pronostica
 COBERTURA_MESES = int(os.getenv("COBERTURA_MESES", "4"))       # cuantos meses de plan cubre una compra (cuatrimestre)
 ATIPICA_K = float(os.getenv("ATIPICA_K", "3"))
+CAIDA_PCT = float(os.getenv("CAIDA_PCT", "0.5"))              # caida = vende esta fraccion o menos de lo normal
+CAIDA_MIN_PIEZAS = float(os.getenv("CAIDA_MIN_PIEZAS", "2"))  # no revisar productos de menos piezas al mes
+CAIDA_MESES = int(os.getenv("CAIDA_MESES", "6"))              # meses cerrados que se revisan buscando caidas
 ATIPICA_MONTO_MIN = float(os.getenv("ATIPICA_MONTO_MIN", "20000"))
+CAIDA_MONTO_MIN = float(os.getenv("CAIDA_MONTO_MIN", str(ATIPICA_MONTO_MIN)))  # venta dejada de hacer minima para revisarla
 # nivel de servicio objetivo por clase ABC: probabilidad de no quedarse sin stock durante el tiempo de entrega
 NIVEL_SERVICIO = {"A": float(os.getenv("NIVEL_SERVICIO_A", "0.97")), "B": float(os.getenv("NIVEL_SERVICIO_B", "0.95")), "C": float(os.getenv("NIVEL_SERVICIO_C", "0.90"))}
 
@@ -332,31 +336,70 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
 
 
 async def detectar_atipicas(db: AsyncSession, periodo: str = None) -> dict:
-    """Revisa el mes indicado (por omision, el mes en curso y el ultimo cerrado) contra su historia por SKU x canal."""
-    objetivos = [periodo] if periodo else [ultimo_mes_cerrado(), sumar_meses(ultimo_mes_cerrado(), 1)]
-    nuevas = 0
-    for obj in objetivos:
-        periodos, series, _ = await historia(db, hasta=obj, meses=25, con_perdidas=False)
-        montos = {(s, c): float(m or 0) for s, c, m in (await db.execute(select(Venta.sku, Venta.canal, func.sum(Venta.monto)).where(
-            Venta.periodo == obj).group_by(Venta.sku, Venta.canal))).all()}
-        existentes = {(a.sku, a.canal) for a in (await db.execute(select(Atipica).where(Atipica.periodo == obj))).scalars()}
-        eventos = {(e.sku, e.canal) for e in (await db.execute(select(Evento))).scalars()}
-        for (sku, canal), y in series.items():
-            hist, valor = [v for v in y[:-1]], y[-1]
-            hist = hist[next((i for i, v in enumerate(hist) if v > 0), len(hist)):]
-            alto, bajo, esperado, umbral = motor.atipico(hist, valor, ATIPICA_K)
-            monto = montos.get((sku, canal), 0.0)
-            if not (alto or bajo) or (sku, canal) in existentes:
+    """Ventas muy altas: mes en curso y ultimo cerrado. Caidas (posible falta de existencias): ultimos CAIDA_MESES meses cerrados.
+    Con periodo, solo ese mes. Una sola lectura de historia para todos los meses."""
+    cerrado = ultimo_mes_cerrado()
+    altas = [periodo] if periodo else [cerrado, sumar_meses(cerrado, 1)]
+    bajas = ([periodo] if periodo and periodo <= cerrado else []) if periodo else [sumar_meses(cerrado, -i) for i in range(CAIDA_MESES)]
+    objetivos = sorted(set(altas) | set(bajas))
+    hasta = objetivos[-1]
+    meses = 25 + len(rango_periodos(objetivos[0], hasta)) - 1
+    periodos, series, _ = await historia(db, hasta=hasta, meses=meses, con_perdidas=False)
+    _, con_perd, _ = await historia(db, hasta=hasta, meses=meses)   # las caidas ya cubiertas con venta perdida no se vuelven a marcar
+    pos = {p: i for i, p in enumerate(periodos)}
+    montos = {(s, c, p): float(m or 0) for s, c, p, m in (await db.execute(select(Venta.sku, Venta.canal, Venta.periodo, func.sum(Venta.monto)).where(
+        Venta.periodo.in_(objetivos)).group_by(Venta.sku, Venta.canal, Venta.periodo))).all()}
+    existentes = {(a.sku, a.canal, a.periodo) for a in (await db.execute(select(Atipica).where(Atipica.periodo.in_(objetivos)))).scalars()}
+    eventos = {(e.sku, e.canal) for e in (await db.execute(select(Evento))).scalars()}
+    doce = sumar_meses(cerrado, -11)
+    precio = {s: float(m or 0) / float(q) for s, m, q in (await db.execute(select(Venta.sku, func.sum(Venta.monto), func.sum(Venta.cantidad)).where(
+        and_(Venta.periodo >= doce, Venta.periodo <= cerrado)).group_by(Venta.sku))).all() if q and q > 0}
+    nuevas = {"altas": 0, "caidas": 0}
+    for (sku, canal), y in series.items():
+        for obj in objetivos:
+            i = pos[obj]
+            if (sku, canal, obj) in existentes:
                 continue
-            if alto and monto < ATIPICA_MONTO_MIN:
-                continue
-            if bajo and obj > ultimo_mes_cerrado():
-                continue   # el mes en curso aun no termina: una caida todavia no es atipica
-            db.add(Atipica(sku=sku, canal=canal, periodo=obj, cantidad=valor, esperado=esperado, umbral=umbral, monto=monto,
-                           direccion="alta" if alto else "baja", notificada=(sku, canal) in eventos))
-            nuevas += 1
+            hist = y[max(0, i - 24):i]
+            hist = hist[next((k for k, v in enumerate(hist) if v > 0), len(hist)):]
+            monto = montos.get((sku, canal, obj), 0.0)
+            if obj in altas:
+                alto, _, esperado, umbral = motor.atipico(hist, y[i], ATIPICA_K)
+                if alto and monto >= ATIPICA_MONTO_MIN:
+                    db.add(Atipica(sku=sku, canal=canal, periodo=obj, cantidad=y[i], esperado=esperado, umbral=umbral, monto=monto,
+                                   direccion="alta", notificada=(sku, canal) in eventos))
+                    nuevas["altas"] += 1
+                    continue
+            if obj in bajas:
+                hp = con_perd.get((sku, canal), y)
+                cae, esperado = motor.caida(hp[max(0, i - 24):i], hp[i], CAIDA_PCT, CAIDA_MIN_PIEZAS)
+                impacto = (esperado - hp[i]) * precio.get(sku, 0.0) if cae else 0.0
+                if cae and impacto >= CAIDA_MONTO_MIN:
+                    db.add(Atipica(sku=sku, canal=canal, periodo=obj, cantidad=y[i], esperado=esperado, impacto=round(impacto, 2),
+                                   umbral=round(esperado * (1 - CAIDA_PCT), 2), monto=monto, direccion="baja", notificada=False))
+                    nuevas["caidas"] += 1
     await db.commit()
-    return {"nuevas": nuevas, "periodos": objetivos}
+    return {"nuevas": nuevas["altas"] + nuevas["caidas"], **nuevas, "periodos": objetivos}
+
+
+async def existencia_en_mes(db: AsyncSession, pares: list) -> dict:
+    """Evidencia de falta de existencias: por (sku, periodo), dias con foto de inventario y dias con disponible en cero.
+    Las fotos se guardan una por dia desde que corre la actualizacion diaria; meses anteriores quedan sin dato."""
+    if not pares:
+        return {}
+    skus = sorted({s for s, _ in pares})
+    pers = sorted({p for _, p in pares})
+    desde, hasta = date.fromisoformat(pers[0] + "-01"), date.fromisoformat(sumar_meses(pers[-1], 1) + "-01")
+    dias = defaultdict(lambda: [0, 0, None])
+    q = select(StockFoto.sku, StockFoto.fecha, func.sum(StockFoto.cantidad - StockFoto.reservado)).where(
+        and_(StockFoto.sku.in_(skus), StockFoto.fecha >= desde, StockFoto.fecha < hasta)).group_by(StockFoto.sku, StockFoto.fecha)
+    for sku, f, disp in (await db.execute(q)).all():
+        d = dias[(sku, f.isoformat()[:7])]
+        disp = float(disp or 0)
+        d[0] += 1
+        d[1] += disp <= 0
+        d[2] = disp if d[2] is None else min(d[2], disp)
+    return {k: {"dias_foto": v[0], "dias_sin_existencia": v[1], "minimo": v[2]} for k, v in dias.items()}
 
 
 MESES_NOMBRE = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]

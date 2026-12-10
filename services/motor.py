@@ -414,6 +414,22 @@ def clasificar_abc(montos: dict) -> dict:
     return out
 
 
+def caida(historia, valor, pct=0.5, min_piezas=2.0):
+    """Caida de venta que vale la pena revisar (muchas veces es falta de existencias). Devuelve (es_caida, esperado).
+    Solo en productos que venden casi todos los meses (menos de 30 % de meses en cero en el ultimo ano):
+    el mes vende la mitad o menos (pct) de su mediana de 12 meses. No marca si el mismo mes del ano pasado
+    tambien fue bajo (temporada) ni productos de menos de min_piezas al mes."""
+    h = np.asarray(historia[-12:], dtype=float)
+    if len(h) < 6 or float(np.mean(h == 0)) >= 0.3:
+        return False, None
+    esperado = float(np.median(h))
+    if esperado < min_piezas or valor > esperado * (1 - pct):
+        return False, esperado
+    if len(historia) >= 12 and historia[-12] <= esperado * (1 - pct / 2):
+        return False, esperado    # el mismo mes del ano pasado tambien fue bajo: es temporada
+    return True, esperado
+
+
 def atipico(historia, valor, k=3.0):
     """Mediana + k * desviacion robusta (MAD). Devuelve (es_alto, es_bajo, esperado, umbral_alto).
     Demanda intermitente (30 % o mas de meses en cero): se compara contra los meses con venta y ademas

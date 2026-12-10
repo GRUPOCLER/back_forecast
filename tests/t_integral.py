@@ -364,6 +364,16 @@ async def main():
             dm = lambda h: next(x["demanda"] for x in h if x["periodo"] == per)
             ok(abs(dm(despues) - dm(antes) - 7) < 0.01, "la venta perdida suma a la demanda de ese mes")
             ok((await c.post("/api/eventos/caida-sin-stock", headers=H, json={"sku": "REF-200", "canal": "Mayoreo", "periodo": sumar_meses(ULT, 2), "cantidad": 3, "nota": "futuro no"})).status_code == 400, "solo meses cerrados")
+            from services import motor as _m
+            base = [20, 22, 19, 21, 20, 23, 18, 22, 21, 20, 19, 22]
+            ok(_m.caida(base, 6)[0] and not _m.caida(base, 14)[0], "caida: marca 6 de ~20, no marca 14")
+            ok(not _m.caida([20, 0, 0, 21, 0, 19, 0, 0, 20, 0, 0, 22], 0)[0], "caida: producto intermitente no se marca")
+            ok(not _m.caida([5] + base[1:], 6)[0], "caida: mes flojo de temporada (bajo el ano pasado) no se marca")
+            ok(not _m.caida([1, 2, 1, 1, 2, 1, 1, 2, 1, 1, 1, 2], 0)[0], "caida: productos de menos de 2 piezas al mes no se marcan")
+            rd = (await c.post("/api/eventos/atipicas/detectar", headers=H)).json()
+            ok("caidas" in rd and len(rd["periodos"]) >= 6, f"detectar revisa caidas de varios meses {rd}")
+            bajas = (await c.get("/api/eventos/atipicas?estado=&direccion=baja", headers=H)).json()
+            ok(all(b["direccion"] == "baja" and "existencia" in b for b in bajas), f"filtro de caidas con evidencia de existencias ({len(bajas)})")
             at = (await c.get("/api/eventos/atipicas?estado=", headers=H)).json()
             if at:
                 a0 = at[0]

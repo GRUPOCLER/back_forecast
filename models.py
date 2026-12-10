@@ -228,6 +228,7 @@ class Atipica(Base):
     umbral = Column(Float)
     monto = Column(Float)
     direccion = Column(String(6), default="alta")    # alta | baja
+    impacto = Column(Float)                          # caidas: (lo normal - lo vendido) x precio promedio de 12 meses
     notificada = Column(Boolean, default=False)
     estado = Column(String(12), default="pendiente", index=True)  # pendiente | revisada
     clasificacion = Column(String(20))               # evento_unico | tendencia | promocion | error
