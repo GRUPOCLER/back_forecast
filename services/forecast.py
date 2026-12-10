@@ -87,7 +87,29 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
     corrida.resumen = json.dumps({"metodos": metodos, "desde": futuros[0], "hasta": futuros[-1], "horizonte_prueba": motor.HORIZONTE_PRUEBA,
                                   "phi": motor.PHI}, ensure_ascii=False)
     await db.commit()
+    await depurar(db)
     return {"corrida": corrida.id, "oficial": corrida.oficial, "series": n, "ultimo_mes_cerrado": hasta, "metodos": dict(metodos), "periodos": [futuros[0], futuros[-1]]}
+
+
+CONSERVAR_TRABAJO = int(os.getenv("FORECAST_VERSIONES_TRABAJO", "3"))
+
+
+async def depurar(db) -> int:
+    """Cada corrida ocupa ~14 MB con 4,000 SKU. Se conservan: todas las oficiales (miden la precision), la primera
+    de cada mes (respaldo si no hubo oficial), la vigente y las ultimas versiones de trabajo. De las demas se borran
+    los valores (el registro de la corrida se queda para la bitacora)."""
+    cs = (await db.execute(select(ForecastCorrida).order_by(ForecastCorrida.id))).scalars().all()
+    primera = {}
+    for c in cs:
+        primera.setdefault(c.ultimo_mes_cerrado, c.id)
+    trabajo = [c.id for c in cs if not c.oficial and not c.vigente and c.id not in primera.values()]
+    borrar = trabajo[:-CONSERVAR_TRABAJO] if CONSERVAR_TRABAJO > 0 else trabajo
+    if borrar:
+        from sqlalchemy import delete
+        await db.execute(delete(ForecastValor).where(ForecastValor.corrida_id.in_(borrar)))
+        await db.execute(update(ForecastCorrida).where(ForecastCorrida.id.in_(borrar)).values(series=0))
+        await db.commit()
+    return len(borrar)
 
 
 async def corrida_vigente(db):
