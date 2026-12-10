@@ -4,7 +4,7 @@ from fastapi.responses import Response
 from sqlalchemy import select, delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
-from models import Canal, MapeoCanal, Equivalencia, Producto, Bitacora, Usuario, Venta
+from models import Canal, MapeoCanal, Equivalencia, Producto, Bitacora, Usuario, Venta, Parametro
 from auth import solo_admin, planeacion, lectura, bitacora
 from conectores.base import ERPS, SIN_CANAL
 from services import odoo
@@ -142,7 +142,8 @@ async def productos(q: str = "", db: AsyncSession = Depends(get_db), u: Usuario 
     if q.strip():
         t = f"%{q.strip()}%"
         qq = qq.where(Producto.sku.ilike(t) | Producto.descripcion.ilike(t))
-    return [{"sku": p.sku, "descripcion": p.descripcion, "categoria": p.categoria, "costo": p.costo, "lead_time_meses": p.lead_time_meses}
+    return [{"sku": p.sku, "descripcion": p.descripcion, "categoria": p.categoria, "costo": p.costo, "lead_time_meses": p.lead_time_meses,
+             "lead_time_odoo": p.lead_time_odoo, "moq": p.moq, "moq_odoo": p.moq_odoo, "multiplo": p.multiplo, "criticidad": p.criticidad}
             for p in (await db.execute(qq.order_by(Producto.sku).limit(50))).scalars()]
 
 
@@ -151,11 +152,115 @@ async def editar_producto(sku: str, body: dict, db: AsyncSession = Depends(get_d
     p = (await db.execute(select(Producto).where(Producto.sku == sku))).scalar_one_or_none()
     if not p:
         raise HTTPException(404, "Producto no encontrado.")
-    lt = body.get("lead_time_meses")
-    p.lead_time_meses = float(lt) if lt not in (None, "") else None
+    cambios = []
+    for campo, minimo, maximo in (("lead_time_meses", 0, 36), ("moq", 0, 1e7), ("multiplo", 0, 1e6), ("criticidad", 0.5, 2)):
+        if campo not in body:
+            continue
+        v = body.get(campo)
+        if v in (None, ""):
+            setattr(p, campo, None)
+        else:
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"Valor inválido para {campo}.")
+            if not minimo <= v <= maximo:
+                raise HTTPException(400, f"{campo} debe estar entre {minimo} y {maximo:g}.")
+            setattr(p, campo, v)
+        cambios.append(f"{campo}={getattr(p, campo)}")
     await db.commit()
-    await bitacora(db, u.usuario, "lead_time", f"{sku} = {p.lead_time_meses}")
+    await bitacora(db, u.usuario, "producto", f"{sku}: {', '.join(cambios)}")
     return {"ok": True}
+
+
+@router.get("/parametros")
+async def ver_parametros(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    from services import politica
+    return await politica.listar(db)
+
+
+@router.put("/parametros")
+async def guardar_parametros(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+    """body: {clave: valor}. Los porcentajes llegan como fraccion (0.238 = 23.8 %)."""
+    from services import politica
+    cambios = []
+    for k, v in body.items():
+        if k not in politica.PARAMETROS:
+            raise HTTPException(400, f"Parámetro desconocido: {k}")
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Valor inválido para {k}.")
+        if v < 0 or (k in politica.PORCENTAJES and v > 1):
+            raise HTTPException(400, f"Valor fuera de rango para {k}.")
+        if k == "periodo_revision" and not 0.25 <= v <= 6:
+            raise HTTPException(400, "El periodo de revisión debe estar entre 0.25 y 6 meses.")
+        r = (await db.execute(select(Parametro).where(Parametro.clave == k))).scalar_one_or_none()
+        if r:
+            r.valor, r.actualizado_por = v, u.usuario
+        else:
+            db.add(Parametro(clave=k, valor=v, actualizado_por=u.usuario))
+        cambios.append(f"{k}={v:g}")
+    val = await politica.leer(db)
+    for k, v in body.items():
+        val[k] = float(v)
+    if val["ns_piso"] > val["ns_techo"]:
+        raise HTTPException(400, "El nivel de servicio mínimo no puede ser mayor que el máximo.")
+    if val["rentabilidad_minima"] > val["rentabilidad_clara"]:
+        raise HTTPException(400, "La rentabilidad mínima no puede ser mayor que la rentabilidad clara.")
+    await db.commit()
+    await bitacora(db, u.usuario, "parametros", ", ".join(cambios))
+    return await politica.listar(db)
+
+
+@router.get("/productos/plantilla")
+async def plantilla_productos(u: Usuario = Depends(lectura)):
+    return Response(excel({"PRODUCTOS": (["SKU", "LEAD_TIME_MESES", "MOQ", "MULTIPLO", "CRITICIDAD"], [["ABC-123", 3.5, 50, 10, 1.1]])}),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="plantilla_parametros_producto.xlsx"'})
+
+
+@router.post("/productos/cargar")
+async def cargar_productos(archivo: UploadFile = File(...), db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+    """Carga masiva de lead time, MOQ, multiplo y criticidad por SKU. Celda vacia = no cambia."""
+    hojas = leer_hojas(archivo.filename or "", await archivo.read())
+    filas = hojas.get("PRODUCTOS") or next(iter(hojas.values()), [])
+    campos = {"LEAD_TIME_MESES": ("lead_time_meses", 0, 36), "MOQ": ("moq", 0, 1e7), "MULTIPLO": ("multiplo", 0, 1e6), "CRITICIDAD": ("criticidad", 0.5, 2)}
+    errores, cambios = [], []
+    existentes = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_([norm(f.get("SKU")) for f in filas])))).scalars()}
+    for i, f in enumerate(filas, start=2):
+        sku = norm(f.get("SKU"))
+        if not sku:
+            continue
+        p = existentes.get(sku)
+        if not p:
+            errores.append(f"Fila {i}: el SKU {sku} no existe. Sincroniza Odoo o carga el archivo semanal primero.")
+            continue
+        nuevo = {}
+        for col, (campo, mn, mx) in campos.items():
+            v = f.get(col)
+            if v in (None, ""):
+                continue
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                errores.append(f"Fila {i}: {col} no es número.")
+                continue
+            if not mn <= v <= mx:
+                errores.append(f"Fila {i}: {col} fuera de rango ({mn} a {mx:g}).")
+                continue
+            nuevo[campo] = v
+        cambios.append((p, nuevo))
+        if len(errores) >= 50:
+            break
+    if errores:
+        raise HTTPException(400, {"mensaje": "El archivo tiene errores. No se guardó nada.", "errores": errores[:50]})
+    for p, nuevo in cambios:
+        for k, v in nuevo.items():
+            setattr(p, k, v)
+    await db.commit()
+    await bitacora(db, u.usuario, "productos", f"{len(cambios)} SKU actualizados por archivo")
+    return {"actualizados": len(cambios)}
 
 
 @router.get("/bitacora")

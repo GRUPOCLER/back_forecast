@@ -4,6 +4,13 @@ from sqlalchemy import inspect, text
 
 COLUMNAS = [
     ("forecast_corridas", "oficial", "BOOLEAN DEFAULT FALSE"),
+    ("forecast_valores", "rmse", "FLOAT"),
+    ("productos", "lead_time_odoo", "FLOAT"),
+    ("productos", "moq", "FLOAT"),
+    ("productos", "moq_odoo", "FLOAT"),
+    ("productos", "multiplo", "FLOAT"),
+    ("productos", "criticidad", "FLOAT"),
+    ("ventas", "vendedor", "VARCHAR(150)"),
 ]
 
 

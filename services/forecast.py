@@ -72,7 +72,7 @@ async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
         n += 1
         for i, p in enumerate(futuros):
             filas.append({"corrida_id": corrida.id, "sku": sku, "canal": canal, "periodo": p, "p10": r["p10"][i], "p50": r["p50"][i],
-                          "p90": r["p90"][i], "metodo": r["metodo"], "error_prueba": r["error_prueba"], "clase_abc": abc.get(sku, "C"),
+                          "p90": r["p90"][i], "metodo": r["metodo"], "error_prueba": r["error_prueba"], "rmse": r.get("rmse"), "clase_abc": abc.get(sku, "C"),
                           "clase_xyz": r["xyz"]})
     from sqlalchemy import insert
     for i in range(0, len(filas), 5000):
@@ -166,7 +166,7 @@ async def requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0, 
         if texto:
             filas = [f for f in filas if texto.strip().upper() in f["sku"].upper()]
         if solo_alertas:
-            filas = [f for f in filas if f["semaforo"] != "ok" or f["linea_urgente"] > 0]
+            filas = [f for f in filas if f["semaforo"] != "ok" or f["linea_urgente"] > 0 or f["politica"]["estado"] not in ("ok", "sin_dato")]
         if solo_estrellas:
             filas = [f for f in filas if f.get("cuadrante") == "estrella"]
         return {**base, "filas": filas}
@@ -193,11 +193,16 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
         if r.disparador == "auto":
             reglas_auto[r.sku] += 1
     camino, camino_pronto = defaultdict(float), defaultdict(float)
+    primera_llegada = {}
     limite_pronto = hoy() + timedelta(days=45)
     for o in (await db.execute(select(OcAbierta))).scalars():
-        camino[o.sku] += float(o.cantidad_pendiente or 0)
+        pend = float(o.cantidad_pendiente or 0)
+        camino[o.sku] += pend
         if o.fecha_esperada and o.fecha_esperada <= limite_pronto:
-            camino_pronto[o.sku] += float(o.cantidad_pendiente or 0)
+            camino_pronto[o.sku] += pend
+        if pend > 0:
+            f = o.fecha_esperada or hoy()
+            primera_llegada[o.sku] = min(primera_llegada.get(o.sku, f), f)
     skus = set(demanda) | set(ss) | ({sku} if sku else set())
     if sku:
         skus = {sku}
@@ -213,19 +218,28 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
         for i, v in enumerate(y[-12:]):
             por_sku[s_][i] += v
     abc = {}
+    err_var = defaultdict(float)     # suma de varianzas del error por canal (los canales se suponen independientes)
     vig = await corrida_vigente(db)
     if vig:
-        for s_, a in (await db.execute(select(ForecastValor.sku, ForecastValor.clase_abc).where(ForecastValor.corrida_id == vig.id).distinct())).all():
+        FV = ForecastValor
+        for s_, a, rmse, wape, prom in (await db.execute(select(FV.sku, FV.clase_abc, FV.rmse, FV.error_prueba, func.avg(FV.p50)).where(
+                FV.corrida_id == vig.id).group_by(FV.sku, FV.canal, FV.clase_abc, FV.rmse, FV.error_prueba))).all():
             abc[s_] = a or "C"
-    z = {k: statistics.NormalDist().inv_cdf(v) for k, v in NIVEL_SERVICIO.items()}
-    from services import margen
+            if rmse is not None:
+                err_var[s_] += float(rmse) ** 2
+            elif wape is not None and prom:
+                err_var[s_] += (1.25 * float(wape) * float(prom)) ** 2     # error absoluto medio x 1.25 ~ desviacion
+    from services import margen, politica
     from services import cache
-    cuad = {k: v["cuadrante"] for k, v in (await cache.memo("margen", lambda: margen.calcular(db)))["skus"].items()}
+    mg = (await cache.memo("margen", lambda: margen.calcular(db)))["skus"]
+    cuad = {k: v["cuadrante"] for k, v in mg.items()}
+    params = await politica.leer(db)
     if solo_estrellas:
         skus = {s for s in skus if cuad.get(s) == "estrella"}
     filas = []
     for s in skus:
-        lt = (prods[s].lead_time_meses if s in prods and prods[s].lead_time_meses else LEAD_TIME_MESES)
+        pr_ = prods.get(s)
+        lt = (pr_.lead_time_meses if pr_ and pr_.lead_time_meses else pr_.lead_time_odoo if pr_ and pr_.lead_time_odoo else params["lead_time_defecto"])
         meses_plan = [demanda[s].get(p, 0.0) for p in periodos]
         prom = (sum(meses_plan[:12]) / max(1, len(meses_plan[:12]))) if meses_plan else 0.0
         dem_lt = prom * lt
@@ -239,7 +253,25 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
         y12 = por_sku.get(s)
         sigma = statistics.pstdev(y12) if y12 and sum(y12) > 0 else 0.0
         clase = abc.get(s, "C")
-        ss_sug = math.ceil(z[clase] * sigma * math.sqrt(lt)) if sigma > 0 else 0
+        if s in err_var and err_var[s] > 0:
+            sig_d, fuente = math.sqrt(err_var[s]), "error_forecast"
+        else:
+            sig_d, fuente = sigma, "variacion_venta"
+        m_ = mg.get(s)
+        costo_u = float(pr_.costo or 0) if pr_ else 0.0
+        if m_ and m_.get("piezas"):
+            cu = m_["utilidad"] / m_["piezas"]
+        elif pr_ and pr_.precio and costo_u:
+            cu = float(pr_.precio) - costo_u
+        else:
+            cu = None
+        llegada = primera_llegada.get(s)
+        pol = politica.calcular(d=prom, sigma_d=sig_d, fuente_sigma=fuente, lt=lt, costo=costo_u, cu=cu,
+                                criticidad=pr_.criticidad if pr_ else None, moq=(pr_.moq or pr_.moq_odoo) if pr_ else None,
+                                multiplo=pr_.multiplo if pr_ else None, disponible=disp, en_camino=cam,
+                                meses_llegada=max(0.0, (llegada - hoy()).days / 30.44) if llegada else None,
+                                p=params, ns_respaldo=NIVEL_SERVICIO[clase])
+        ss_sug = pol["stock_seguridad"]
         if ss_sug <= 0:
             ss_eval = "sin_dato"
         elif ssv < ss_sug * 0.7:
@@ -248,7 +280,7 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
             ss_eval = "alto"
         else:
             ss_eval = "adecuado"
-        if solo_alertas and sem == "ok" and urgente == 0:
+        if solo_alertas and sem == "ok" and urgente == 0 and pol["estado"] in ("ok", "sin_dato"):
             continue
         sugerencia = ""
         if urgente > 0:
@@ -261,7 +293,7 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
                       "linea_demanda": round(lin_dem, 2), "linea_urgente": round(urgente, 2), "total": round(lin_dem + urgente, 2),
                       "monto_estimado": round((lin_dem + urgente) * (p.costo if p and p.costo else 0), 2),
                       "semaforo": sem, "cuadrante": cuad.get(s), "clase_abc": clase, "ss_sugerido": ss_sug, "ss_evaluacion": ss_eval,
-                      "nivel_servicio": NIVEL_SERVICIO[clase], "desviacion_mensual": round(sigma, 2), "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
+                      "nivel_servicio": pol["nivel_servicio"], "desviacion_mensual": round(sigma, 2), "politica": pol, "lead_time_meses": lt, "reglas_odoo_automaticas": reglas_auto.get(s, 0), "sugerencia": sugerencia})
     orden = {"sin_stock": 0, "en_seguridad": 1, "reordenar": 2, "ok": 3}
     # dentro del mismo semaforo, las estrellas (mucha venta y mucho margen) van primero
     filas.sort(key=lambda f: (orden[f["semaforo"]], f["cuadrante"] != "estrella", -f["total"]))
@@ -294,3 +326,38 @@ async def detectar_atipicas(db: AsyncSession, periodo: str = None) -> dict:
             nuevas += 1
     await db.commit()
     return {"nuevas": nuevas, "periodos": objetivos}
+
+
+MESES_NOMBRE = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def explicar(hist: list, mes0: int, periodos: list | None = None) -> dict | None:
+    """Tendencia x temporada en palabras sencillas para el detalle del SKU y para el asistente."""
+    d = motor.descomponer(hist, mes0)
+    if not d:
+        return None
+    lect = []
+    if d["picos"] and periodos:
+        nombres = [f"{MESES_NOMBRE[int(periodos[i][5:7]) - 1]} {periodos[i][:4]}" for i in d["picos"] if i < len(periodos)]
+        d["picos_periodos"] = [periodos[i] for i in d["picos"] if i < len(periodos)]
+        lect.append(f"Ojo: {', '.join(nombres)} se sale{'n' if len(nombres) > 1 else ''} mucho de lo normal. Para leer la temporada se tomó como un mes alto pero normal; "
+                    "si fue un pedido único, márcalo en Seguimiento > Ventas atípicas para que el pronóstico tampoco lo cuente.")
+    c = d["cambio_mensual_pct"]
+    if abs(c) < 0.005:
+        lect.append("La tendencia está estable: sin contar la temporada, vende más o menos lo mismo cada mes.")
+    else:
+        lect.append(f"La tendencia va {'al alza' if c > 0 else 'a la baja'}: sin contar la temporada, cambia cerca de {abs(c) * 100:.1f} % al mes (se modera hacia el futuro).")
+    if d["con_temporada"]:
+        f = d["factores"]
+        alto = sorted(range(12), key=lambda m: -f[m])[:3]
+        bajo = sorted(range(12), key=lambda m: f[m])[:2]
+        if max(f) - min(f) < 0.25:
+            lect.append("La temporada es suave: ningún mes se separa mucho del promedio.")
+        else:
+            lect.append("Meses fuertes: " + ", ".join(f"{MESES_NOMBRE[m]} ({f[m]:.2f}×)" for m in alto) + ". Meses flojos: "
+                        + ", ".join(f"{MESES_NOMBRE[m]} ({f[m]:.2f}×)" for m in bajo) + ".")
+        lect.append("Un factor de 1.30× significa que ese mes suele vender 30 % arriba de la tendencia; 0.70× significa 30 % abajo.")
+    else:
+        lect.append("Todavía no hay dos años de ventas regulares, así que no se calcula temporada: el pronóstico solo sigue la tendencia.")
+    d["lecturas"] = lect
+    return d

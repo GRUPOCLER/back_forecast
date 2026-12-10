@@ -25,7 +25,7 @@ SISTEMA = """<rol>
 Eres el Asistente de Forecast de Grupo CLER (maquinaria agricola y refacciones). Ayudas a Planeacion de la Demanda, gerentes y directores comerciales, Compras y Direccion a entender y ajustar el forecast. Respondes siempre en espanol, claro y breve.
 </rol>
 <alcance>
-Solo atiendes: forecast estadistico y plan de demanda (SKU, canal, mes, cuatrimestre); precision y sesgo; forecast contra real; stock, stock de seguridad, cobertura y requerimiento de compra; ventas atipicas, eventos extraordinarios, backorders y ventas perdidas; ajustes al plan acordados en reuniones.
+Solo atiendes: forecast estadistico y plan de demanda (SKU, canal, mes, cuatrimestre); tendencia y temporada de los productos; precision y sesgo; forecast contra real; stock, stock de seguridad, minimo, maximo, nivel de servicio, cobertura y requerimiento de compra; rentabilidad del inventario; ventas atipicas y pedidos atipicos por cliente y por vendedor; eventos extraordinarios, backorders y ventas perdidas; ajustes al plan acordados en reuniones.
 Si te preguntan algo fuera de esto, responde exactamente: "Solo puedo ayudar con el forecast y la planeacion de la demanda." y no sigas.
 </alcance>
 <reglas_de_datos>
@@ -34,6 +34,9 @@ Si te preguntan algo fuera de esto, responde exactamente: "Solo puedo ayudar con
 3. Cita la fuente (Odoo, SAP, R1) y la fecha de corte que devuelven las herramientas. Si un corte tiene mas de 7 dias, advierte.
 4. Distingue siempre: forecast (estadistico), plan de demanda (con ajustes aprobados), real (vendido) y venta perdida.
 5. Si un dato luce atipico o incompleto, dilo en vez de interpretarlo como tendencia.
+6. Las tendencias y predicciones son solo estadisticas (historia, temporada, patrones). No inventes causas de mercado: si la causa importa, sugiere preguntar al vendedor o al cliente que aparecen en las herramientas.
+7. Para explicar por que el sistema pronostica un numero, usa explicar_producto (tendencia x factor del mes). Para saber quien compro de mas, usa consultar_pedidos_atipicos.
+8. El usuario puede estar viendo una pantalla concreta: si llega un bloque <contexto_pantalla>, usalo para entender a que SKU o vista se refiere, pero sigue llamando herramientas para las cifras.
 </reglas_de_datos>
 <ajustes>
 - Puedes simular escenarios sin guardar.
@@ -58,10 +61,17 @@ HERRAMIENTAS = [
      "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}, "canal": {"type": "string"}}, "required": ["sku"]}},
     {"name": "consultar_historico", "description": "Demanda mensual de los ultimos 24 meses (ventas + ventas perdidas, con atipicas ya topadas) para un SKU, opcionalmente un canal.",
      "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}, "canal": {"type": "string"}}, "required": ["sku"]}},
-    {"name": "consultar_stock_compra", "description": "Stock disponible, stock de seguridad, OC en camino, semaforo y requerimiento de compra (linea de demanda + linea urgente) de un SKU.",
+    {"name": "consultar_stock_compra", "description": "Stock disponible, OC en camino y las dos vistas de compra de un SKU: reglas de Odoo (stock de seguridad de Odoo, linea de demanda + linea urgente) y 'politica' sugerida (estado: quiebre/urge_anticipar/critico/ordenar/ok/sobreinventario, nivel de servicio optimo por margen, stock de seguridad, minimo, maximo, compra sugerida con MOQ, rentabilidad del inventario).",
      "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"]}},
-    {"name": "listar_alertas_compra", "description": "SKUs en alerta (sin stock, en stock de seguridad o por reordenar), los mas criticos primero.",
-     "input_schema": {"type": "object", "properties": {"limite": {"type": "integer", "default": 20}}}},
+    {"name": "listar_alertas_compra", "description": "SKUs que requieren accion, los mas criticos primero. Filtra por estado de la politica si se indica.",
+     "input_schema": {"type": "object", "properties": {"limite": {"type": "integer", "default": 20},
+                                                       "estado": {"type": "string", "enum": ["quiebre", "urge_anticipar", "critico", "ordenar", "sobreinventario"]}}}},
+    {"name": "explicar_producto", "description": "Por que el sistema pronostica lo que pronostica para un SKU: tendencia (sin temporada, cambio % mensual), factores de temporada por mes (1.0 = mes normal), cuenta mes por mes tendencia x factor, metodo elegido y su error en la prueba.",
+     "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}, "canal": {"type": "string"}}, "required": ["sku"]}},
+    {"name": "consultar_pedidos_atipicos", "description": "Pedidos fuera de lo normal (mucho mas grandes que el pedido tipico del producto) con cliente, vendedor, canal y monto arriba de lo normal; resumen por cliente y por vendedor. Filtros opcionales.",
+     "input_schema": {"type": "object", "properties": {"meses": {"type": "integer", "default": 3}, "cliente": {"type": "string"}, "vendedor": {"type": "string"}, "sku": {"type": "string"}}}},
+    {"name": "consultar_parametros", "description": "Parametros globales de la politica de inventario (tasa de mantener, periodo de revision, piso y techo de nivel de servicio, variacion del tiempo de entrega, tolerancia de sobreinventario, umbrales de rentabilidad). Solo lectura.",
+     "input_schema": {"type": "object", "properties": {}}},
     {"name": "consultar_margen", "description": "Matriz margen-rotacion de los ultimos 12 meses: estrellas (muchas ventas, mucho margen), volumen, joyas y por revisar, con su stock.",
      "input_schema": {"type": "object", "properties": {"cuadrante": {"type": "string", "enum": ["estrella", "volumen", "joya", "revisar"]}}}},
     {"name": "consultar_atipicas", "description": "Ventas atipicas detectadas (pendientes o revisadas).",
@@ -124,7 +134,36 @@ async def ejecutar(nombre: str, args: dict, db: AsyncSession, u: Usuario) -> dic
                 "nota": "Stock y requerimiento son del SKU en todos los canales." + (" Simulacion: no se guardo nada." if factor != 1.0 else "")}
     if nombre == "listar_alertas_compra":
         r = await forecast.requerimiento(db, solo_alertas=True)
-        return {"cortes_stock": r["cortes_stock"], "filas": r["filas"][:max(1, min(50, int(args.get("limite") or 20)))]}
+        filas = r["filas"]
+        if args.get("estado"):
+            filas = [f for f in filas if f["politica"]["estado"] == args["estado"]]
+        return {"cortes_stock": r["cortes_stock"], "filas": filas[:max(1, min(50, int(args.get("limite") or 20)))]}
+    if nombre == "explicar_producto":
+        periodos, series, _ = await forecast.historia(db, meses=36, sku=sku, canal=canal)
+        permitidos = canales_de(u)
+        hist = [0.0] * len(periodos)
+        for (_s, c), y in series.items():
+            if permitidos is None or c in permitidos:
+                hist = [a + b for a, b in zip(hist, y)]
+        p = await forecast.plan(db, sku=sku, canal=canal, canales=permitidos, desde=sumar_meses(ultimo_mes_cerrado(), 1))
+        metodos = sorted({(f["canal"], f["metodo"], f["error_prueba"]) for f in p["filas"]}, key=lambda x: x[0])
+        return {"sku": sku, "canal": canal or "todos los permitidos", "historia_36m": dict(zip(periodos, hist)),
+                "explicacion": forecast.explicar(hist, int(periodos[0][5:7]) - 1, periodos) if periodos else None,
+                "metodo_por_canal": [{"canal": c, "metodo": m, "error_prueba_wape": e} for c, m, e in metodos],
+                "nota": "Factores por mes calendario: indice 0 = enero. La explicacion es la lectura tendencia x temporada; el plan oficial puede usar otro metodo si le atino mejor."}
+    if nombre == "consultar_pedidos_atipicos":
+        from services import clientes, cache
+        meses = max(1, min(12, int(args.get("meses") or 3)))
+        c = canales_de(u)
+        r = await cache.memo(("clientes_atipicos", meses, tuple(sorted(c)) if c else None), lambda: clientes.analizar(db, meses, c))
+        cli, ven = str(args.get("cliente") or "").strip().upper(), str(args.get("vendedor") or "").strip().upper()
+        ped = [x for x in r["pedidos"] if (not sku or x["sku"] == sku) and (not cli or cli in x["cliente"].upper()) and (not ven or ven in x["vendedor"].upper())]
+        return {"desde": r["desde"], "hasta": r["hasta"], "regla": r["regla"], "total_pedidos": len(ped), "pedidos": ped[:30],
+                "por_cliente": [x for x in r["por_cliente"] if not cli or cli in x["cliente"].upper()][:15],
+                "por_vendedor": [x for x in r["por_vendedor"] if not ven or ven in x["vendedor"].upper()][:15], "lecturas": r["lecturas"]}
+    if nombre == "consultar_parametros":
+        from services import politica
+        return {"parametros": await politica.listar(db)}
     if nombre == "consultar_margen":
         from services import margen
         req = await forecast.requerimiento(db)
@@ -177,8 +216,21 @@ async def _llamar(mensajes: list) -> dict:
     return r.json()
 
 
-async def conversar(db: AsyncSession, u: Usuario, historial: list) -> dict:
-    """historial: [{'rol': 'usuario'|'asistente', 'texto': str}] (el front guarda la conversacion)."""
+def _contexto(ctx) -> str:
+    """Lo que el usuario esta viendo (pantalla, SKU, canal, filtros). Solo texto corto y sin instrucciones."""
+    if not isinstance(ctx, dict):
+        return ""
+    partes = []
+    for k in ("pantalla", "pestana", "sku", "canal", "filtros"):
+        v = ctx.get(k)
+        if v:
+            partes.append(f"{k}: {str(v)[:120]}")
+    return ("<contexto_pantalla>\n" + "\n".join(partes) + "\n</contexto_pantalla>\n\n") if partes else ""
+
+
+async def conversar(db: AsyncSession, u: Usuario, historial: list, contexto: dict | None = None) -> dict:
+    """historial: [{'rol': 'usuario'|'asistente', 'texto': str}] (el front guarda la conversacion).
+    contexto: pantalla que el usuario esta viendo (asistente flotante)."""
     if not configurado():
         return {"texto": "El asistente no está activo: falta la variable ANTHROPIC_API_KEY en el servidor.", "acciones": []}
     if await gasto_mes(db) >= PRESUPUESTO_MXN:
@@ -189,6 +241,9 @@ async def conversar(db: AsyncSession, u: Usuario, historial: list) -> dict:
         return {"texto": "Escribe tu pregunta.", "acciones": []}
     while mensajes and mensajes[0]["role"] != "user":
         mensajes.pop(0)
+    pre = _contexto(contexto)
+    if pre:
+        mensajes[-1] = {"role": "user", "content": pre + mensajes[-1]["content"]}
     t_in = t_out = 0
     acciones = []
     texto = ""

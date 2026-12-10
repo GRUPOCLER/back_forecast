@@ -3,6 +3,7 @@
 Por cada serie se prueban varios metodos dejando fuera los ultimos meses (prueba contra meses pasados);
 gana el de menor error y se vuelve a ajustar con toda la historia. Metodos:
   promedio_movil, suavizado (SES), tendencia (Holt amortiguado), estacional (SES x indices mensuales),
+  holt_winters (tendencia + temporada que se actualizan cada mes; Canela et al., cap. 13),
   repetir_anio (mismo mes del anio anterior), intermitente (TSB, para demanda con muchos meses en cero).
 """
 import math
@@ -75,6 +76,106 @@ def f_estacional(y, h, mes0=0):
     return np.array([nivel * idx[(mes0 + n + k) % 12] for k in range(h)])
 
 
+def _hw_inicio(y, mes0):
+    """Arranque de Holt-Winters con los dos primeros anios: nivel = promedio del 1er anio,
+    pendiente = cambio mensual promedio entre anios, factores = venta del mes / promedio de su anio."""
+    a1, a2 = np.mean(y[:12]), np.mean(y[12:24])
+    nivel, pend = float(a1), float((a2 - a1) / 12)
+    fac = np.ones(12)
+    for m in range(12):
+        vals = [y[i] / (a1 if i < 12 else a2) for i in range(24) if (mes0 + i) % 12 == m and (a1 if i < 12 else a2) > 0]
+        if vals:
+            fac[m] = float(np.mean(vals))
+    fac = np.clip(fac, 0.05, 6.0)
+    return nivel, pend, fac / np.mean(fac)
+
+
+def ajustar_hw(y, mes0, phi=0.9, rejilla=((0.2, 0.05, 0.1), (0.4, 0.15, 0.1), (0.2, 0.05, 0.3), (0.5, 0.1, 0.2))):
+    """Holt-Winters multiplicativo con pendiente amortiguada (phi). Prueba una rejilla corta de
+    (alfa, beta, gamma) y se queda con la de menor error absoluto un paso adelante.
+    Devuelve (nivel, pendiente, factores[12 por mes calendario], parametros) o None."""
+    y = np.asarray(y, dtype=float)
+    if len(y) < 24:
+        return None
+    mejor = None
+    for a, b, g in rejilla:
+        nivel, pend, fac = _hw_inicio(y, mes0)
+        fac = fac.copy()
+        e = 0.0
+        for i in range(12, len(y)):
+            m = (mes0 + i) % 12
+            pred = max(0.0, (nivel + phi * pend) * fac[m])
+            if i >= 24:
+                e += abs(y[i] - pred)
+            previo = nivel
+            base = y[i] / fac[m] if fac[m] > 0 else nivel
+            nivel = max(0.0, a * base + (1 - a) * (nivel + phi * pend))
+            pend = b * (nivel - previo) + (1 - b) * phi * pend
+            if nivel > 0:
+                fac[m] = min(6.0, max(0.05, g * (y[i] / nivel) + (1 - g) * fac[m]))
+        if mejor is None or e < mejor[0]:
+            mejor = (e, nivel, pend, fac / np.mean(fac), (a, b, g))
+    return mejor[1], mejor[2], mejor[3], {"alfa": mejor[4][0], "beta": mejor[4][1], "gamma": mejor[4][2], "phi": phi}
+
+
+def f_holt_winters(y, h, mes0=0, phi=0.9):
+    r = ajustar_hw(recortar_picos(y)[0], mes0, phi)
+    if r is None:
+        return f_estacional(y, h, mes0)
+    nivel, pend, fac, _ = r
+    n = len(y)
+    out, acum = [], 0.0
+    for k in range(1, h + 1):
+        acum += phi ** k
+        out.append((nivel + acum * pend) * fac[(mes0 + n + k - 1) % 12])
+    return np.maximum(np.array(out), 0)
+
+
+def recortar_picos(y, k=4.0):
+    """Topa meses extremos (mediana + k x MAD de los meses con venta) para que un pedido unico no se lea
+    como temporada. Devuelve (serie topada, indices topados)."""
+    y = np.asarray(y, dtype=float)
+    nz = y[y > 0]
+    if len(nz) < 6:
+        return y, []
+    med = float(np.median(nz))
+    lim = med + k * max(float(np.median(np.abs(nz - med))) * 1.4826, 0.25 * med, 1.0)
+    idx = [int(i) for i in np.where(y > lim)[0]]
+    return np.minimum(y, lim), idx
+
+
+def descomponer(y, mes0, h=12, phi=0.9):
+    """Explicacion para el usuario: tendencia (nivel sin temporada) x factor del mes = pronostico.
+    Con 24 meses o mas usa Holt-Winters; con menos, solo tendencia (factores = 1).
+    Los meses extremos se topan antes de leer la temporada y se informan en 'picos' (indice en la serie original)."""
+    y = np.asarray([max(0.0, float(v)) for v in y], dtype=float)
+    inicio = int(np.argmax(y > 0)) if (y > 0).any() else len(y)
+    mes0 = (mes0 + inicio) % 12
+    y = y[inicio:]
+    n = len(y)
+    if n < 4:
+        return None
+    y, picos = recortar_picos(y)
+    picos = [i + inicio for i in picos]
+    r = ajustar_hw(y, mes0, phi) if n >= 24 and float(np.mean(y == 0)) < 0.3 else None
+    if r:
+        nivel, pend, fac, params = r
+    else:
+        nivel = float(np.mean(y[-6:]))
+        pend = float((np.mean(y[-3:]) - np.mean(y[-6:-3])) / 3) if n >= 6 else 0.0
+        fac, params = np.ones(12), None
+    futuro, acum = [], 0.0
+    for k in range(1, h + 1):
+        acum += phi ** k
+        m = (mes0 + n + k - 1) % 12
+        t = max(0.0, nivel + acum * pend)
+        futuro.append({"mes": m, "tendencia": round(float(t), 2), "factor": round(float(fac[m]), 3), "resultado": round(float(t) * float(fac[m]), 2)})
+    cambio = (pend / nivel) if nivel > 0 else 0.0
+    return {"con_temporada": r is not None, "picos": picos, "nivel": round(float(nivel), 2), "pendiente_mensual": round(float(pend), 3),
+            "cambio_mensual_pct": round(float(cambio), 4), "factores": [round(float(v), 3) for v in fac],
+            "parametros": params, "futuro": futuro}
+
+
 def f_repetir_anio(y, h, mes0=0):
     n = len(y)
     return np.array([y[n - 12 + (k % 12)] for k in range(h)], dtype=float)
@@ -113,6 +214,8 @@ def candidatos(y, mes0):
     if n >= 24:
         c["estacional"] = lambda t, h, m: f_estacional(t, h, m)
         c["repetir_anio"] = lambda t, h, m: f_repetir_anio(t, h, m)
+        if ceros < 0.3 and float(np.mean(y)) >= 3:      # con muy poca venta la temporada es puro ruido
+            c["holt_winters"] = lambda t, h, m: f_holt_winters(t, h, m)
     if ceros >= 0.3:
         c["intermitente"] = lambda t, h, m: f_intermitente(t, h)
     return c
@@ -124,7 +227,7 @@ def wape(real, pred):
     return float(np.abs(real - pred).sum() / s) if s > 0 else float(np.abs(real - pred).sum() > 0)
 
 
-SENCILLEZ = {"promedio_movil": 0, "suavizado": 1, "intermitente": 1, "repetir_anio": 2, "tendencia": 3, "estacional": 4}
+SENCILLEZ = {"promedio_movil": 0, "suavizado": 1, "intermitente": 1, "repetir_anio": 2, "tendencia": 3, "estacional": 4, "holt_winters": 5}
 HORIZONTE_PRUEBA = 3      # se evalua que tan bien pronostica los siguientes 3 meses
 CORTES = 4                # en hasta 4 momentos distintos del pasado
 TOLERANCIA = 0.05         # si un metodo mas sencillo falla a lo mas 5 % mas que el mejor, se prefiere el sencillo
@@ -195,7 +298,7 @@ def pronosticar(y, mes0: int, h: int = 12) -> dict:
     p10 = np.maximum(p50 + bajo * escala, 0)
     p90 = p50 + alto * escala
     return {"metodo": nombre, "p10": [round(float(v), 2) for v in p10], "p50": [round(float(v), 2) for v in p50],
-            "p90": [round(float(v), 2) for v in p90], "error_prueba": round(err, 4), "xyz": xyz, "nota": "",
+            "p90": [round(float(v), 2) for v in p90], "error_prueba": round(err, 4), "rmse": round(float(np.sqrt(np.mean(e ** 2))), 3) if len(e) else None, "xyz": xyz, "nota": "",
             "cortes": len(e)}
 
 

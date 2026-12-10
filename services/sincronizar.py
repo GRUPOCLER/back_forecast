@@ -48,6 +48,10 @@ async def _productos(db, prods: list):
         if p["sku"] in existentes:
             e = existentes[p["sku"]]
             e.descripcion, e.categoria, e.costo, e.precio = p["descripcion"], p["categoria"], p["costo"], p["precio"]
+            if "lead_time_odoo" in p:
+                e.lead_time_odoo = p["lead_time_odoo"]
+            if "moq_odoo" in p:
+                e.moq_odoo = p["moq_odoo"]
         else:
             db.add(Producto(**p))
 
@@ -83,7 +87,7 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
             filas.append({"erp_origen": erp, "ref_origen": v["ref"][:80], "fecha": v["fecha"], "periodo": periodo(v["fecha"]),
                           "sku": sku_de(v["sku_origen"]), "canal": canal, "almacen": (v.get("almacen") or "")[:80],
                           "cliente": (v.get("cliente") or "")[:200], "documento": (v.get("documento") or "")[:80],
-                          "cantidad": v["cantidad"], "monto": v["monto"]})
+                          "cantidad": v["cantidad"], "monto": v["monto"], "vendedor": (v.get("vendedor") or "")[:150] or None})
         if errores:
             raise ErrorCarga("Hay canales que no existen en el catálogo. No se guardó nada.", errores)
         if erp == "ODOO":

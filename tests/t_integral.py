@@ -37,7 +37,8 @@ for k in range(30, -1, -1):
             continue
         pid += 1; lid += 1
         pedidos.append({"id": pid, "date_order": f"{p}-10 10:00:00", "state": "sale", "team_id": [7, "Mayoreo Equipos"],
-                        "partner_id": [100 + sku_id, f"Cliente {sku_id}"], "warehouse_id": [1, "Paso del Toro"], "name": f"S{pid:05d}"})
+                        "partner_id": [100 + sku_id, f"Cliente {sku_id}"], "warehouse_id": [1, "Paso del Toro"], "name": f"S{pid:05d}",
+                        "user_id": [50, "Vendedor B"] if cant == 400 else [51, "Vendedor A"]})
         lineas.append({"id": lid, "order_id": [pid, f"S{pid:05d}"], "product_id": [sku_id, "x"], "product_uom_qty": cant,
                        "price_subtotal": cant * 1000, "display_type": False})
 PRODUCTOS = {1: "SEM-100", 2: "REF-200", 3: "REF-300", 9: "ANTICIPO"}
@@ -97,7 +98,11 @@ def handler_ia(req):
     llamadas_ia.append(cuerpo)
     ultimo = cuerpo["messages"][-1]
     if isinstance(ultimo["content"], str):
-        if "minuta" in ultimo["content"]:
+        if "temporada" in ultimo["content"]:
+            uso = {"type": "tool_use", "id": "t3", "name": "explicar_producto", "input": {"sku": "SEM-100"}}
+        elif "vendedor" in ultimo["content"]:
+            uso = {"type": "tool_use", "id": "t4", "name": "consultar_pedidos_atipicos", "input": {"vendedor": "vendedor b"}}
+        elif "minuta" in ultimo["content"]:
             uso = {"type": "tool_use", "id": "t2", "name": "proponer_ajuste",
                    "input": {"sku": "REF-200", "canal": "Mayoreo", "periodo": sumar_meses(ULT, 2), "cantidad": 12, "motivo": "Acuerdo en reunión con Mayoreo: promoción", "referencia": "Minuta 01"}}
         else:
@@ -190,7 +195,52 @@ async def main():
             ok(req["linea_urgente"] == 0, "la OC en camino cubre el faltante de SS")
             ok(abs(req["total"] - max(0, req["demanda_cobertura"] + 10 - 5 - 20)) < 0.01, "total = demanda + SS - disponible - en camino")
             ok(req["semaforo"] == "en_seguridad", "semaforo en seguridad")
-            ok(req["ss_sugerido"] > 0 and req["ss_evaluacion"] in ("bajo", "adecuado", "alto") and req["nivel_servicio"] in (0.97, 0.95, 0.9), f"stock de seguridad sugerido {req['ss_sugerido']} ({req['ss_evaluacion']})")
+            ok(req["ss_sugerido"] > 0 and req["ss_evaluacion"] in ("bajo", "adecuado", "alto") and 0.8 <= req["nivel_servicio"] <= 0.995, f"stock de seguridad sugerido {req['ss_sugerido']} ({req['ss_evaluacion']})")
+            pol = req["politica"]
+            ok(pol["minimo"] >= pol["stock_seguridad"] and pol["maximo"] > pol["minimo"], f"politica: SS {pol['stock_seguridad']} <= minimo {pol['minimo']} < maximo {pol['maximo']}")
+            ok(pol["base_nivel_servicio"] == "margen" and pol["nivel_servicio"] > 0.9, f"nivel de servicio por margen (60 %): {pol['nivel_servicio']}")
+            ok(pol["fuente_sigma"] in ("error_forecast", "variacion_venta"), "sigma con fuente declarada")
+            # misma cuenta que la hoja Inv_Compras v4.3 (fila HKM5220): NS 95.5 %, SS 5,216, minimo 22,256, maximo 27,125
+            from services import politica as _pol
+            _p = {k: v[0] for k, v in _pol.PARAMETROS.items()}
+            h = _pol.calcular(d=4868.6, sigma_d=881.4, fuente_sigma="x", lt=3.5, costo=543, cu=230.45, criticidad=1, moq=500, multiplo=1,
+                              disponible=12900, en_camino=0, meses_llegada=None, p=_p, ns_respaldo=.95)
+            ok(h["nivel_servicio"] == 0.9554 and abs(h["stock_seguridad"] - 5216) <= 1 and abs(h["minimo"] - 22256) <= 1 and abs(h["maximo"] - 27125) <= 1,
+               f"reproduce la hoja Inv_Compras: {h['nivel_servicio']} {h['stock_seguridad']} {h['minimo']} {h['maximo']}")
+            h2 = _pol.calcular(d=10, sigma_d=2, fuente_sigma="x", lt=3, costo=100, cu=50, criticidad=1, moq=None, multiplo=None,
+                               disponible=2, en_camino=50, meses_llegada=1.0, p=_p, ns_respaldo=.95)
+            ok(h2["estado"] == "urge_anticipar" and h2["compra_sugerida"] == 0, "urge anticipar: el transito llega tarde, no comprar")
+            h3 = _pol.calcular(d=10, sigma_d=2, fuente_sigma="x", lt=3, costo=100, cu=50, criticidad=1, moq=None, multiplo=None,
+                               disponible=200, en_camino=0, meses_llegada=None, p=_p, ns_respaldo=.95)
+            ok(h3["estado"] == "sobreinventario" and h3["exceso"] > 0, "sobreinventario arriba del maximo + 20 %")
+            ok(pol["estado"] in ("urge_anticipar", "critico", "ordenar", "quiebre"), f"estado de politica {pol['estado']}")
+            ok(pol["veredicto"] in ("rentable", "marginal", "no_rentable"), f"rentabilidad {pol['rentabilidad']} {pol['veredicto']}")
+            pr = (await c.get("/api/admin/parametros", headers=H)).json()
+            ok(len(pr) == 11 and any(x["clave"] == "tasa_mantener" for x in pr), "parametros de la politica")
+            r = await c.put("/api/admin/parametros", headers=H, json={"ns_piso": 0.99, "ns_techo": 0.9})
+            ok(r.status_code == 400, "valida piso > techo")
+            r = await c.put("/api/admin/parametros", headers=H, json={"tasa_mantener": 0.5})
+            ok(r.status_code == 200, "guarda parametro")
+            pol2 = (await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]["politica"]
+            ok(pol2["nivel_servicio"] < pol["nivel_servicio"], f"mas costo de mantener baja el nivel de servicio ({pol2['nivel_servicio']} < {pol['nivel_servicio']})")
+            await c.put("/api/admin/parametros", headers=H, json={"tasa_mantener": 0.238})
+            r = await c.patch("/api/admin/productos/SEM-100", headers=H, json={"moq": 40, "multiplo": 10})
+            ok(r.status_code == 200, "guarda MOQ y multiplo")
+            pol3 = (await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]["politica"]
+            ok(pol3["compra_sugerida"] == 0 or (pol3["compra_sugerida"] >= 40 and pol3["compra_sugerida"] % 10 == 0), f"compra respeta MOQ y multiplo: {pol3['compra_sugerida']}")
+            sd = (await c.get("/api/forecast/serie?sku=SEM-100", headers=H)).json()
+            ex = sd.get("explicacion")
+            ca = (await c.get("/api/reportes/clientes-atipicos?meses=3", headers=H)).json()
+            ok(ca["total_pedidos"] >= 1 and ca["pedidos"][0]["sku"] == "SEM-100" and ca["pedidos"][0]["vendedor"] == "Vendedor B",
+               f"pedido atipico con cliente y vendedor: {ca['pedidos'][:1]}")
+            ok(ca["por_cliente"][0]["cliente"] == "Cliente 1" and ca["por_vendedor"][0]["vendedor"] == "Vendedor B" and ca["lecturas"], "resumen por cliente y vendedor")
+            ok(all(p["sku"] != "REF-200" for p in ca["pedidos"]), "pedidos normales no se marcan")
+            at1 = (await c.get("/api/eventos/atipicas?estado=", headers=H)).json()
+            aq = next((x for x in at1 if x["sku"] == "SEM-100"), None)
+            if aq:
+                qe = (await c.get(f"/api/eventos/atipicas/{aq['id']}/clientes", headers=H)).json()
+                ok(qe and qe[0]["cliente"] == "Cliente 1" and qe[0]["vendedor"] == "Vendedor B", "quien explica la venta atipica del mes")
+            ok(ex and len(ex["futuro"]) == 12 and len(ex["factores"]) == 12 and ex["lecturas"], "explicacion tendencia x temporada")
             r1 = (await c.get("/api/forecast/compras?sku=R1-777", headers=H)).json()["filas"][0]
             ok(r1["linea_urgente"] == 3, "R1: SS 5 con 2 disponibles -> 3 urgentes")
             sim = (await c.get("/api/forecast/compras?sku=REF-200&factor=2", headers=H)).json()["filas"][0]
@@ -227,6 +277,14 @@ async def main():
             r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "Aplica lo de la minuta de hoy"}]})
             borr = (await c.get("/api/ajustes?estado=borrador", headers=H)).json()
             ok(any(x["origen"] == "ia" and x["sku"] == "REF-200" for x in borr), "IA deja ajuste en borrador")
+            n0 = len(llamadas_ia)
+            r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Tiene temporada?"}], "contexto": {"pantalla": "Forecast", "sku": "SEM-100"}})
+            d = r.json()
+            ok(d["acciones"][0]["herramienta"] == "explicar_producto" and d["acciones"][0]["ok"], "IA explica tendencia y temporada")
+            ok("<contexto_pantalla>" in llamadas_ia[n0]["messages"][-1]["content"] and "SEM-100" in llamadas_ia[n0]["messages"][-1]["content"], "IA recibe la pantalla que ve el usuario")
+            r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Qué vendedor vendió de más?"}]})
+            d = r.json()
+            ok(d["acciones"][0]["herramienta"] == "consultar_pedidos_atipicos" and d["acciones"][0]["ok"] and "Vendedor B" in json.dumps(llamadas_ia[-1]["messages"][-1]["content"]), "IA consulta pedidos atipicos por vendedor")
             e = (await c.get("/api/ia/estado", headers=H)).json()
             ok(0 < e["gastado_mxn"] < 1, f"gasto IA registrado en pesos ({e['gastado_mxn']})")
             ia.PRESUPUESTO_MXN = 0.0001

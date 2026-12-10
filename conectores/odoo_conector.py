@@ -1,7 +1,8 @@
 """Conector Odoo v19 de SOLO LECTURA. Usa services/odoo.py (lista blanca de metodos de lectura).
 Campos supuestos (confirmar con /api/odoo/diagnostico):
   sale.order.line: order_id, product_id, product_uom_qty, price_subtotal, display_type
-  sale.order: date_order, state, team_id, partner_id, warehouse_id, name
+  sale.order: date_order, state, team_id, partner_id, warehouse_id, name, user_id (vendedor)
+  product.supplierinfo: product_tmpl_id, product_id, min_qty, delay, sequence  (MOQ y tiempo de entrega del proveedor)
   res.partner: category_id
   stock.quant: product_id, location_id, quantity, reserved_quantity  (ubicaciones internas)
   stock.location: warehouse_id
@@ -19,13 +20,14 @@ CODIGOS_EXCLUIR = {norm(c) for c in os.getenv("CODIGOS_EXCLUIR", "ANTICIPO").spl
 
 CAMPOS = {
     "sale.order.line": ["order_id", "product_id", "product_uom_qty", "price_subtotal", "display_type"],
-    "sale.order": ["date_order", "state", "team_id", "partner_id", "warehouse_id", "name"],
+    "sale.order": ["date_order", "state", "team_id", "partner_id", "warehouse_id", "name", "user_id"],
     "res.partner": ["category_id"],
     "stock.quant": ["product_id", "location_id", "quantity", "reserved_quantity"],
     "stock.location": ["warehouse_id", "usage"],
     "purchase.order.line": ["order_id", "product_id", "product_qty", "qty_received", "date_planned", "partner_id", "display_type"],
     "stock.warehouse.orderpoint": ["product_id", "warehouse_id", "product_min_qty", "product_max_qty", "trigger"],
-    "product.product": ["default_code", "name", "categ_id", "standard_price", "lst_price"],
+    "product.product": ["default_code", "name", "categ_id", "standard_price", "lst_price", "product_tmpl_id"],
+    "product.supplierinfo": ["product_tmpl_id", "product_id", "min_qty", "delay", "sequence", "partner_id"],
 }
 
 
@@ -58,8 +60,39 @@ async def productos_por_id(ids) -> dict:
     for pid, r in (await _leer("product.product", ids, CAMPOS["product.product"])).items():
         # textos recortados al tamano de las columnas (hay descripciones y rutas de categoria muy largas)
         out[pid] = {"sku": (norm(r.get("default_code")) or f"ID-{pid}")[:80], "descripcion": " ".join(str(r.get("name") or "").split())[:300],
-                    "categoria": str(_m2o(r.get("categ_id"))[1] or "")[:150], "costo": r.get("standard_price") or 0, "precio": r.get("lst_price") or 0}
+                    "categoria": str(_m2o(r.get("categ_id"))[1] or "")[:150], "costo": r.get("standard_price") or 0, "precio": r.get("lst_price") or 0,
+                    "_tmpl": _m2o(r.get("product_tmpl_id"))[0]}
+    await _proveedor(out)
+    for v in out.values():
+        v.pop("_tmpl", None)
     return out
+
+
+async def _proveedor(prods: dict):
+    """MOQ y tiempo de entrega (dias -> meses) del proveedor principal (menor 'sequence') de cada producto.
+    Si el modelo no existe o no hay datos, se deja vacio y aplica el parametro general."""
+    tmpls = list({v["_tmpl"] for v in prods.values() if v.get("_tmpl")})
+    if not tmpls:
+        return
+    filas = []
+    try:
+        for i in range(0, len(tmpls), 1000):
+            filas += await _todo("product.supplierinfo", [["product_tmpl_id", "in", tmpls[i:i + 1000]]], CAMPOS["product.supplierinfo"], orden="sequence, id")
+    except Exception:
+        return
+    por_tmpl, por_prod = {}, {}
+    for f in filas:
+        pid = _m2o(f.get("product_id"))[0]
+        if pid:
+            por_prod.setdefault(pid, f)
+        else:
+            por_tmpl.setdefault(_m2o(f.get("product_tmpl_id"))[0], f)
+    for pid, v in prods.items():
+        f = por_prod.get(pid) or por_tmpl.get(v.get("_tmpl"))
+        if f:
+            dias = float(f.get("delay") or 0)
+            v["lead_time_odoo"] = round(dias / 30.44, 2) if dias > 0 else None
+            v["moq_odoo"] = float(f.get("min_qty") or 0) or None
 
 
 async def ventas(desde: date) -> tuple:
@@ -88,7 +121,8 @@ async def ventas(desde: date) -> tuple:
         out.append({"ref": f"SOL-{l['id']}", "fecha": fecha(p["date_order"]), "sku_origen": prod["sku"], "canal": None,
                     "equipo": _m2o(p.get("team_id"))[1], "etiquetas": [tags.get(t, "") for t in (partners.get(pid, {}).get("category_id") or [])],
                     "almacen": _m2o(p.get("warehouse_id"))[1], "cliente": pnom, "documento": p.get("name") or "",
-                    "cantidad": float(l.get("product_uom_qty") or 0), "monto": float(l.get("price_subtotal") or 0)})
+                    "cantidad": float(l.get("product_uom_qty") or 0), "monto": float(l.get("price_subtotal") or 0),
+                    "vendedor": _m2o(p.get("user_id"))[1] or ""})
     return out, list(prods.values())
 
 

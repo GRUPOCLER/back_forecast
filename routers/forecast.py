@@ -54,7 +54,7 @@ async def serie(sku: str, canal: str = "", db: AsyncSession = Depends(get_db), u
     """Historia mensual (24 meses) + plan para un SKU, de un canal o de todos los permitidos."""
     if canal and not puede_canal(u, canal):
         raise HTTPException(403, "No tienes acceso a ese canal.")
-    periodos, series, _ = await forecast.historia(db, meses=24, sku=sku, canal=canal or None)
+    periodos, series, _ = await forecast.historia(db, meses=36, sku=sku, canal=canal or None)
     permitidos = canales_de(u)
     hist = [0.0] * len(periodos)
     for (s, c), y in series.items():
@@ -66,8 +66,10 @@ async def serie(sku: str, canal: str = "", db: AsyncSession = Depends(get_db), u
         x = fut.setdefault(f["periodo"], {"periodo": f["periodo"], "p10": 0, "p50": 0, "p90": 0, "plan": 0})
         for k in ("p10", "p50", "p90", "plan"):
             x[k] += f[k] or 0
-    return {"sku": sku, "canal": canal or None, "historia": [{"periodo": a, "demanda": b} for a, b in zip(periodos, hist)],
-            "plan": sorted(fut.values(), key=lambda x: x["periodo"]), "metodo": p["filas"][0]["metodo"] if p["filas"] else None}
+    explicacion = forecast.explicar(hist, int(periodos[0][5:7]) - 1, periodos) if periodos else None
+    return {"sku": sku, "canal": canal or None, "historia": [{"periodo": a, "demanda": b} for a, b in list(zip(periodos, hist))[-24:]],
+            "plan": sorted(fut.values(), key=lambda x: x["periodo"]), "metodo": p["filas"][0]["metodo"] if p["filas"] else None,
+            "explicacion": explicacion}
 
 
 @router.get("/compras")

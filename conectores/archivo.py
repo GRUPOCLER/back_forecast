@@ -4,7 +4,7 @@ from conectores.base import ERPS_ARCHIVO
 from services.util import leer_hojas, num, fecha, norm
 
 HOJAS = {
-    "VENTAS": ["FECHA", "SKU", "CANAL", "ALMACEN", "CLIENTE", "DOCUMENTO", "CANTIDAD", "MONTO"],
+    "VENTAS": ["FECHA", "SKU", "CANAL", "ALMACEN", "CLIENTE", "DOCUMENTO", "CANTIDAD", "MONTO", "VENDEDOR"],
     "STOCK": ["SKU", "ALMACEN", "CANTIDAD"],
     "OC": ["REFERENCIA", "SKU", "ALMACEN", "CANTIDAD_PENDIENTE", "FECHA_ESPERADA", "PROVEEDOR"],
     "SEGURIDAD": ["SKU", "ALMACEN", "MINIMO", "MAXIMO"],
@@ -16,7 +16,7 @@ MAX_ERRORES = 50
 
 def ejemplo() -> dict:
     return {
-        "VENTAS": (HOJAS["VENTAS"], [["2026-12-01", "ABC-123", "Raiker tiendas", "TIENDA 01", "Publico en general", "FAC-1001", 2, 3500]]),
+        "VENTAS": (HOJAS["VENTAS"], [["2026-12-01", "ABC-123", "Raiker tiendas", "TIENDA 01", "Publico en general", "FAC-1001", 2, 3500, "Juan Perez"]]),
         "STOCK": (HOJAS["STOCK"], [["ABC-123", "TIENDA 01", 15]]),
         "OC": (HOJAS["OC"], [["OC-5531", "ABC-123", "TIENDA 01", 40, "2027-03-15", "Proveedor SA"]]),
         "SEGURIDAD": (HOJAS["SEGURIDAD"], [["ABC-123", "TIENDA 01", 10, 30]]),
@@ -66,7 +66,8 @@ def leer(erp: str, nombre: str, datos: bytes, canal_defecto: str = "") -> dict:
                     doc = str(f.get("DOCUMENTO") or "").strip()
                     out["ventas"].append({"ref": f"{doc or 'SIN-DOC'}-{i}-{fe.isoformat()}-{sku}", "fecha": fe, "sku_origen": sku, "canal": canal,
                                           "equipo": "", "etiquetas": [], "almacen": str(f.get("ALMACEN") or "").strip(),
-                                          "cliente": str(f.get("CLIENTE") or "").strip(), "documento": doc, "cantidad": cant, "monto": monto})
+                                          "cliente": str(f.get("CLIENTE") or "").strip(), "documento": doc, "cantidad": cant, "monto": monto,
+                                          "vendedor": str(f.get("VENDEDOR") or "").strip()})
                 elif hoja == "STOCK":
                     c = num(f.get("CANTIDAD"))
                     if c is None:

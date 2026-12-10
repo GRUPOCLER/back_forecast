@@ -53,7 +53,12 @@ class Producto(Base):
     categoria = Column(String(150))
     costo = Column(Float, default=0)
     precio = Column(Float, default=0)
-    lead_time_meses = Column(Float)                  # opcional por SKU; si no, el global
+    lead_time_meses = Column(Float)                  # opcional por SKU (captura manual); manda sobre el de Odoo
+    lead_time_odoo = Column(Float)                   # meses, del proveedor principal en Odoo (product.supplierinfo.delay)
+    moq = Column(Float)                              # cantidad minima de compra capturada a mano (manda sobre la de Odoo)
+    moq_odoo = Column(Float)                         # cantidad minima del proveedor principal en Odoo (min_qty)
+    multiplo = Column(Float)                         # multiplo de empaque
+    criticidad = Column(Float)                       # factor de criticidad por cliente (1.00 base)
     activo = Column(Boolean, default=True)
     actualizado_en = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -84,6 +89,7 @@ class Venta(Base):
     documento = Column(String(80))
     cantidad = Column(Float, nullable=False, default=0)
     monto = Column(Float, nullable=False, default=0)
+    vendedor = Column(String(150))                   # vendedor del pedido (Odoo: sale.order.user_id)
 
 
 class StockFoto(Base):
@@ -162,6 +168,7 @@ class ForecastValor(Base):
     p90 = Column(Float)
     metodo = Column(String(40))
     error_prueba = Column(Float)                     # WAPE de la prueba contra meses pasados
+    rmse = Column(Float)                             # error tipico (raiz del error cuadratico medio) de esa prueba, en piezas
     clase_abc = Column(String(1))
     clase_xyz = Column(String(1))
 
@@ -262,3 +269,12 @@ class UsoIA(Base):
     costo_usd = Column(Float, default=0)
     pregunta = Column(String(300))
     fecha = Column(DateTime, server_default=func.now())
+
+
+class Parametro(Base):
+    """Parametros globales de la politica de inventario (editables por Planeacion)."""
+    __tablename__ = "parametros"
+    clave = Column(String(40), primary_key=True)
+    valor = Column(Float, nullable=False)
+    actualizado_por = Column(String(80))
+    actualizado_en = Column(DateTime, server_default=func.now(), onupdate=func.now())

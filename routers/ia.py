@@ -21,7 +21,7 @@ async def chat(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depe
     if not isinstance(historial, list):
         raise HTTPException(400, "Formato inválido.")
     try:
-        return await ia.conversar(db, u, historial)
+        return await ia.conversar(db, u, historial, body.get("contexto"))
     except RuntimeError as e:
         raise HTTPException(502, str(e))
 

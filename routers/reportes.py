@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import Usuario
 from auth import lectura, canales_de
-from services import reportes, margen, forecast, cache
+from services import reportes, margen, forecast, cache, clientes
 
 router = APIRouter()
 
@@ -46,3 +46,11 @@ async def margen_rotacion(canal: str = "", db: AsyncSession = Depends(get_db), u
         req = await forecast.requerimiento(db)
         return await margen.reporte(db, {f["sku"]: f["semaforo"] for f in req["filas"]}, canal or None)
     return await cache.memo(("reporte_margen", canal), calc)
+
+
+@router.get("/clientes-atipicos")
+async def clientes_atipicos(meses: int = 3, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Pedidos fuera de lo normal, agrupados por cliente y por vendedor."""
+    meses = max(1, min(12, meses))
+    c = canales_de(u)
+    return await cache.memo(("clientes_atipicos", meses, tuple(sorted(c)) if c else None), lambda: clientes.analizar(db, meses, c))

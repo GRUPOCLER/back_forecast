@@ -78,6 +78,16 @@ async def atipicas(estado: str = "pendiente", db: AsyncSession = Depends(get_db)
     return [ser_a(a) for a in (await db.execute(q.order_by(Atipica.periodo.desc(), Atipica.monto.desc()).limit(500))).scalars()]
 
 
+@router.get("/atipicas/{aid}/clientes")
+async def atipica_clientes(aid: int, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Quien compro en el mes atipico: principales clientes y su vendedor."""
+    from services import clientes
+    a = await db.get(Atipica, aid)
+    if not a or not puede_canal(u, a.canal):
+        raise HTTPException(404, "No encontrada.")
+    return await clientes.quien_explica(db, a.sku, a.canal, a.periodo, 5)
+
+
 @router.post("/atipicas/detectar")
 async def detectar(periodo: str = "", db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
     return await forecast.detectar_atipicas(db, periodo or None)

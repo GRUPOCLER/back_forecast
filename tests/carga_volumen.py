@@ -36,8 +36,10 @@ async def sembrar():
                     continue
                 for _ in range(rnd.choice([1, 1, 2, 3])):
                     ref += 1
+                    q = q * 15 if rnd.random() < 0.003 else q     # algunos pedidos extraordinarios
                     ventas.append({"erp_origen": "ODOO", "ref_origen": f"L{ref}", "fecha": date(int(m[:4]), int(m[5:7]), 10), "periodo": m, "sku": sku, "canal": canal,
-                                   "almacen": "PT", "cliente": f"Cliente {rnd.randint(1, 900)}", "documento": f"S{ref}", "cantidad": q, "monto": q * precio})
+                                   "almacen": "PT", "cliente": f"Cliente {rnd.randint(1, 900)}", "documento": f"S{ref}", "cantidad": q, "monto": q * precio,
+                                   "vendedor": f"Vendedor {rnd.randint(1, 25)}"})
         stock.append({"fecha": hoy(), "erp_origen": "ODOO", "sku": sku, "almacen": "PT", "cantidad": rnd.randint(0, int(base * 8) + 1), "reservado": 0})
         if rnd.random() < 0.6:
             ss.append({"erp_origen": "ODOO", "sku": sku, "almacen": "PT", "minimo": int(base * 2), "maximo": int(base * 6), "disparador": "manual"})
@@ -77,6 +79,8 @@ async def medir():
                 await t("serie", "GET", "/api/forecast/serie?sku=SKU00010")
                 await t("plan paginado", "GET", "/api/forecast/series?por_pagina=50")
                 await t("plan paginado busqueda", "GET", "/api/forecast/series?texto=prueba%2012")
+                await t("clientes atipicos 3m", "GET", "/api/reportes/clientes-atipicos?meses=3")
+                await t("clientes atipicos 12m", "GET", "/api/reportes/clientes-atipicos?meses=12")
 
 
 async def principal():
