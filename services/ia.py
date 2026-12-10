@@ -205,7 +205,7 @@ async def _llamar(mensajes: list) -> dict:
     async with httpx.AsyncClient(timeout=90, transport=_TRANSPORT) as c:
         r = await c.post("https://api.anthropic.com/v1/messages",
                          headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                         json={"model": MODELO, "max_tokens": MAX_TOKENS, "temperature": 0.2, "system": SISTEMA,
+                         json={"model": MODELO, "max_tokens": MAX_TOKENS, "system": SISTEMA,
                                "tools": HERRAMIENTAS, "messages": mensajes})
     if r.status_code >= 400:
         try:
