@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import Usuario
@@ -28,6 +28,15 @@ async def inventario(db: AsyncSession = Depends(get_db), u: Usuario = Depends(le
 @router.get("/perdidas")
 async def perdidas(meses: int = 6, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
     return await reportes.perdidas(db, max(1, min(24, meses)), canales_de(u))
+
+
+@router.get("/abc-xyz/productos")
+async def abc_xyz_productos(celda: str, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Los productos de una celda de la matriz ABC-XYZ (ej. AX), con ultima venta, demanda, forecast, stock y ultima compra."""
+    try:
+        return await cache.memo(("abc_productos", celda.upper()), lambda: reportes.abc_xyz_productos(db, celda))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.get("/abc-xyz")

@@ -13,6 +13,10 @@ COLUMNAS = [
     ("productos", "multiplo", "FLOAT"),
     ("productos", "criticidad", "FLOAT"),
     ("ventas", "vendedor", "VARCHAR(150)"),
+    ("productos", "ultima_compra", "DATE"),
+    ("productos", "ultima_compra_cant", "FLOAT"),
+    ("productos", "ultima_compra_proveedor", "VARCHAR(150)"),
+    ("ventas_perdidas", "atipica_id", "INTEGER"),
     ("ventas", "equipo", "VARCHAR(150)"),
     ("ventas", "etiquetas", "VARCHAR(500)"),
 ]

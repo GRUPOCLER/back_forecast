@@ -62,7 +62,7 @@ def handler(req):
         "stock.quant": [{"id": 1, "product_id": [1, "x"], "location_id": [5, "PT/Stock"], "quantity": 8, "reserved_quantity": 3},
                         {"id": 2, "product_id": [2, "x"], "location_id": [5, "PT/Stock"], "quantity": 100, "reserved_quantity": 0}],
         "purchase.order.line": [{"id": 1, "order_id": [1, "P0001"], "product_id": [1, "x"], "product_qty": 30, "qty_received": 10,
-                                 "date_planned": "2027-03-01 00:00:00", "partner_id": [9, "Proveedor Corea"], "display_type": False}],
+                                 "date_planned": "2027-03-01 00:00:00", "date_order": "2026-11-20 10:00:00", "partner_id": [9, "Proveedor Corea"], "display_type": False}],
         "stock.warehouse.orderpoint": [{"id": 1, "product_id": [1, "x"], "warehouse_id": [1, "Paso del Toro"], "product_min_qty": 10,
                                         "product_max_qty": 60, "trigger": "manual"}],
         "crm.team": [{"id": 7, "name": "Mayoreo Equipos"}], "res.partner.category": [{"id": 3, "name": "ZONA NORTE"}],
@@ -342,6 +342,35 @@ async def main():
             # ---- tablero y tarea nocturna ----
             t = (await c.get("/api/tablero", headers=H)).json()
             ok(t["semaforo"]["en_seguridad"] >= 1 and t["forecast"] is not None, "tablero con semaforo y forecast")
+            # ---- matriz ABC-XYZ: productos de una celda ----
+            mx = (await c.get("/api/reportes/abc-xyz", headers=H)).json()
+            celda = next(x["celda"] for x in mx["celdas"] if x["skus"])
+            pc = (await c.get(f"/api/reportes/abc-xyz/productos?celda={celda}", headers=H)).json()
+            p0 = pc["productos"][0]
+            ok(len(pc["productos"]) == next(x["skus"] for x in mx["celdas"] if x["celda"] == celda) and p0["ultima_venta"] and p0["demanda_12m"] > 0
+               and "disponible" in p0 and "forecast_12m" in p0, f"productos de la celda {celda}: {p0['sku']}")
+            todos = [p for x in mx["celdas"] if x["skus"] for p in (await c.get(f"/api/reportes/abc-xyz/productos?celda={x['celda']}", headers=H)).json()["productos"]]
+            sem = next(p for p in todos if p["sku"] == "SEM-100")
+            ok(sem["ultima_compra"] == "2026-11-20" and sem["ultima_compra_cant"] == 30 and sem["proveedor"] == "Proveedor Corea", f"ultima compra desde las OC de Odoo: {sem['ultima_compra']}")
+            ok((await c.get("/api/reportes/abc-xyz/productos?celda=QQ", headers=H)).status_code == 400, "valida celda")
+            # ---- caida por falta de existencias -> venta perdida ----
+            per = sumar_meses(ULT, -2)
+            sg = (await c.get(f"/api/eventos/caida-sugerida?sku=REF-200&canal=Mayoreo&periodo={per}", headers=H)).json()
+            ok(sg["esperado"] > 0 and "base" in sg, f"sugerencia de venta perdida: {sg}")
+            antes = (await c.get(f"/api/forecast/serie?sku=REF-200&canal=Mayoreo", headers=H)).json()["historia"]
+            r = await c.post("/api/eventos/caida-sin-stock", headers=H, json={"sku": "ref-200", "canal": "Mayoreo", "periodo": per, "cantidad": 7, "nota": "Sin existencias todo el mes"})
+            ok(r.status_code == 200 and r.json()["venta_perdida"]["cantidad"] == 7, f"registra caida sin stock {r.text[:120]}")
+            despues = (await c.get(f"/api/forecast/serie?sku=REF-200&canal=Mayoreo", headers=H)).json()["historia"]
+            dm = lambda h: next(x["demanda"] for x in h if x["periodo"] == per)
+            ok(abs(dm(despues) - dm(antes) - 7) < 0.01, "la venta perdida suma a la demanda de ese mes")
+            ok((await c.post("/api/eventos/caida-sin-stock", headers=H, json={"sku": "REF-200", "canal": "Mayoreo", "periodo": sumar_meses(ULT, 2), "cantidad": 3, "nota": "futuro no"})).status_code == 400, "solo meses cerrados")
+            at = (await c.get("/api/eventos/atipicas?estado=", headers=H)).json()
+            if at:
+                a0 = at[0]
+                r = (await c.post(f"/api/eventos/atipicas/{a0['id']}/revisar", headers=H, json={"clasificacion": "falta_stock", "cantidad": 4, "nota": "No había piezas en almacén"})).json()
+                ok(r["clasificacion"] == "falta_stock" and r["venta_perdida"]["cantidad"] == 4, "revisar atipica como falta de existencias crea venta perdida")
+                r = (await c.post(f"/api/eventos/atipicas/{a0['id']}/revisar", headers=H, json={"clasificacion": "falta_stock", "cantidad": 6, "nota": "Corrección de cantidad"})).json()
+                ok(r["venta_perdida"]["cantidad"] == 6 and r["venta_perdida"]["id"] == r["venta_perdida"]["id"], "revisar de nuevo actualiza la misma venta perdida")
             ok((await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "malo"})).status_code == 403, "tarea nocturna protegida")
             r = await c.post("/api/cargas/tarea-nocturna", headers={"X-Tareas-Token": "tok"})
             ok(r.status_code == 200 and r.json()["estado"] == "ok", f"tarea nocturna corre {r.json()}")

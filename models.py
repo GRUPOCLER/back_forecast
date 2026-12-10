@@ -59,6 +59,9 @@ class Producto(Base):
     moq_odoo = Column(Float)                         # cantidad minima del proveedor principal en Odoo (min_qty)
     multiplo = Column(Float)                         # multiplo de empaque
     criticidad = Column(Float)                       # factor de criticidad por cliente (1.00 base)
+    ultima_compra = Column(Date)                     # Odoo: fecha de la OC confirmada mas reciente
+    ultima_compra_cant = Column(Float)
+    ultima_compra_proveedor = Column(String(150))
     activo = Column(Boolean, default=True)
     actualizado_en = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -250,6 +253,7 @@ class VentaPerdida(Base):
     sku_sustituto = Column(String(80))
     comentario = Column(Text)
     estado = Column(String(10), default="abierto")   # abierto | surtido (backorder) | cerrado
+    atipica_id = Column(Integer)                     # si nacio de revisar una caida atipica (falta de existencias)
     capturado_por = Column(String(60))
     creado_en = Column(DateTime, server_default=func.now())
 

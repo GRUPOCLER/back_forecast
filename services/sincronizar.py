@@ -70,7 +70,11 @@ async def _productos(db, prods: list):
     if not prods:
         return
     existentes = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_([p["sku"] for p in prods])))).scalars()}
-    for p in {x["sku"]: x for x in prods}.values():
+    unidos = {}
+    for x in prods:                      # el mismo SKU llega de ventas, stock, OC y reglas: se juntan sus datos
+        u = unidos.setdefault(x["sku"], {})
+        u.update({k: v for k, v in x.items() if v is not None or k not in u})
+    for p in unidos.values():
         p = {**p, "sku": str(p["sku"])[:80], "descripcion": str(p.get("descripcion") or "")[:300], "categoria": str(p.get("categoria") or "")[:150]}
         if p["sku"] in existentes:
             e = existentes[p["sku"]]
@@ -79,6 +83,8 @@ async def _productos(db, prods: list):
                 e.lead_time_odoo = p["lead_time_odoo"]
             if "moq_odoo" in p:
                 e.moq_odoo = p["moq_odoo"]
+            if p.get("ultima_compra"):
+                e.ultima_compra, e.ultima_compra_cant, e.ultima_compra_proveedor = p["ultima_compra"], p.get("ultima_compra_cant"), p.get("ultima_compra_proveedor")
         else:
             db.add(Producto(**p))
 

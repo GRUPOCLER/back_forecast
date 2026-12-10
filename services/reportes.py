@@ -2,7 +2,7 @@
 Cada reporte trae 'lecturas': frases que interpretan los numeros (calculadas aqui, sin IA)."""
 import os
 from collections import defaultdict
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from models import Producto, ForecastCorrida, ForecastValor, Venta, VentaPerdida, Ajuste
 from services import forecast
@@ -333,16 +333,72 @@ POLITICAS = {
 }
 
 
+async def _clases_abc_xyz(db, vig) -> dict:
+    """sku -> (clase ABC, clase XYZ). Un SKU puede tener XYZ distinto por canal: se toma el mas erratico."""
+    clases = {}
+    for sku, a, x in (await db.execute(select(ForecastValor.sku, ForecastValor.clase_abc, ForecastValor.clase_xyz).where(ForecastValor.corrida_id == vig.id).distinct())).all():
+        prev = clases.get(sku)
+        clases[sku] = (a or "C", max(x or "Z", prev[1]) if prev else (x or "Z"))
+    return clases
+
+
+async def abc_xyz_productos(db: AsyncSession, celda: str) -> dict:
+    """Los productos de una celda de la matriz, con lo que hace falta para decidir: ultima venta, demanda de 12 meses,
+    que tan regular es, forecast, existencia, cobertura, ultima compra y que sugiere la politica de inventario."""
+    celda = (celda or "").upper()
+    if len(celda) != 2 or celda[0] not in "ABC" or celda[1] not in "XYZ":
+        raise ValueError("Celda inválida (por ejemplo AX o CZ).")
+    vig = await forecast.corrida_vigente(db)
+    if not vig:
+        return {"celda": celda, "productos": []}
+    skus = [k for k, v in (await _clases_abc_xyz(db, vig)).items() if f"{v[0]}{v[1]}" == celda]
+    if not skus:
+        return {"celda": celda, "politica": POLITICAS[celda], "productos": []}
+    periodos, series, montos = await forecast.historia(db, meses=12)
+    dem = defaultdict(lambda: [0.0] * len(periodos))
+    for (s_, _c), y in series.items():
+        if s_ in skus:
+            dem[s_] = [a + b for a, b in zip(dem[s_], y)]
+    ult_venta = dict((await db.execute(select(Venta.sku, func.max(Venta.fecha)).where(Venta.sku.in_(skus)).group_by(Venta.sku))).all())
+    prox = sumar_meses(vig.ultimo_mes_cerrado, 1)
+    p3 = sumar_meses(prox, 2)
+    fc = {s_: (float(t12 or 0), float(t3 or 0)) for s_, t12, t3 in (await db.execute(
+        select(ForecastValor.sku, func.sum(ForecastValor.p50), func.sum(case((ForecastValor.periodo <= p3, ForecastValor.p50), else_=0.0)))
+        .where(and_(ForecastValor.corrida_id == vig.id, ForecastValor.sku.in_(skus))).group_by(ForecastValor.sku))).all()}
+    from services import cache
+    req = {f["sku"]: f for f in (await cache.memo("requerimiento", lambda: forecast._requerimiento(db)))["filas"]}
+    prods = {p.sku: p for p in (await db.execute(select(Producto).where(Producto.sku.in_(skus)))).scalars()}
+    import statistics as st
+    filas = []
+    for s_ in skus:
+        y = dem.get(s_, [0.0] * len(periodos))
+        tot = sum(y)
+        prom = tot / 12
+        r = req.get(s_, {})
+        pr = prods.get(s_)
+        disp = float(r.get("disponible", 0.0))
+        t12, t3 = fc.get(s_, (0.0, 0.0))
+        filas.append({"sku": s_, "descripcion": pr.descripcion if pr else "", "categoria": pr.categoria if pr else "",
+                      "ultima_venta": ult_venta[s_].isoformat() if ult_venta.get(s_) else None,
+                      "demanda_12m": round(tot, 1), "promedio_mes": round(prom, 1), "meses_con_venta": sum(1 for v in y if v > 0),
+                      "variacion": round(st.pstdev(y) / prom, 2) if prom > 0 else None, "venta_12m": round(montos.get(s_, 0.0), 2),
+                      "forecast_3m": round(t3, 1), "forecast_12m": round(t12, 1),
+                      "disponible": round(disp, 1), "en_camino": round(float(r.get("en_camino", 0.0)), 1),
+                      "cobertura_meses": round(disp / (t12 / 12), 1) if t12 > 0 else None,
+                      "ultima_compra": pr.ultima_compra.isoformat() if pr and pr.ultima_compra else None,
+                      "ultima_compra_cant": pr.ultima_compra_cant if pr else None, "proveedor": pr.ultima_compra_proveedor if pr else None,
+                      "estado": (r.get("politica") or {}).get("estado"), "compra_sugerida": (r.get("politica") or {}).get("compra_sugerida"),
+                      "cuadrante": r.get("cuadrante")})
+    filas.sort(key=lambda f: -f["venta_12m"])
+    return {"celda": celda, "politica": POLITICAS[celda], "productos": filas}
+
+
 async def abc_xyz(db: AsyncSession) -> dict:
     vig = await forecast.corrida_vigente(db)
     if not vig:
         return {"celdas": [], "lecturas": ["Aún no hay forecast calculado."], "politicas": POLITICAS}
     _, series, montos = await forecast.historia(db, meses=12)
-    clases = {}
-    for sku, a, x in (await db.execute(select(ForecastValor.sku, ForecastValor.clase_abc, ForecastValor.clase_xyz).where(ForecastValor.corrida_id == vig.id).distinct())).all():
-        # un SKU puede tener XYZ distinto por canal: se toma el mas erratico
-        prev = clases.get(sku)
-        clases[sku] = (a, max(x or "Z", prev[1]) if prev else (x or "Z"))
+    clases = await _clases_abc_xyz(db, vig)
     celdas = {f"{a}{x}": {"celda": f"{a}{x}", "skus": 0, "monto": 0.0, "ejemplos": []} for a in "ABC" for x in "XYZ"}
     for sku, (a, x) in clases.items():
         c = celdas[f"{a or 'C'}{x}"]
