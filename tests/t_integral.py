@@ -143,6 +143,26 @@ async def main():
             ok(s["sin_canal"] == 0, "todas las ventas con canal por equipo")
             ok(s["atipicas"]["nuevas"] >= 1, "detecta venta atipica de SEM-100")
             ok(not escrituras, "nunca se escribio en Odoo")
+            # ---- asignacion de canales sin resincronizar ----
+            mp = (await c.get("/api/admin/canales/mapa", headers=H)).json()
+            ok(mp["cobertura"] == 1.0 and mp["equipos"][0]["valor"] == "Mayoreo Equipos" and mp["equipos"][0]["canal"] == "Mayoreo"
+               and any(e["valor"] == "ZONA NORTE" for e in mp["etiquetas"]), f"mapa de canales {mp['cobertura']}")
+            n_c2 = sum(1 for p in pedidos if p["partner_id"][1] == "Cliente 2")
+            r = (await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "cliente", "valor": "Cliente 2", "canal": "Telemarketing"})).json()
+            ok(r["lineas_movidas"] >= n_c2 and r["hacia"].get("Telemarketing"), f"excepcion por cliente reasigna sin resincronizar: {r}")
+            mp = (await c.get("/api/admin/canales/mapa", headers=H)).json()
+            ok(mp["excepciones"][0]["cliente"] == "Cliente 2", "excepciones listadas")
+            r = (await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "cliente", "valor": "Cliente 2", "canal": ""})).json()
+            ok(r["hacia"].get("Mayoreo", 0) >= n_c2, "quitar la excepcion regresa al canal del equipo")
+            r = await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "equipo", "valor": "Mayoreo Equipos", "canal": ""})
+            mp = (await c.get("/api/admin/canales/mapa", headers=H)).json()
+            ok(mp["cobertura"] == 0 and mp["sin_canal"] and mp["sin_canal"][0]["equipos"] == ["Mayoreo Equipos"], "sin regla queda SIN CANAL con su equipo visible")
+            await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "etiqueta", "valor": "ZONA NORTE", "canal": "EFCO"})
+            await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "etiqueta", "valor": "ZONA NORTE", "canal": ""})
+            r = (await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "equipo", "valor": "Mayoreo Equipos", "canal": "Mayoreo"})).json()
+            mp = (await c.get("/api/admin/canales/mapa", headers=H)).json()
+            ok(mp["cobertura"] == 1.0 and r["lineas_movidas"] > 0, "volver a asignar el equipo recupera la cobertura")
+            ok((await c.put("/api/admin/canales/regla", headers=H, json={"tipo": "equipo", "valor": "X", "canal": "No existe"})).status_code == 400, "valida canal")
             ok(len((await c.get("/api/admin/productos?q=SEM", headers=H)).json()[0]["descripcion"]) <= 300, "descripcion larga recortada a 300")
 
             # ---- archivo semanal R1 ----

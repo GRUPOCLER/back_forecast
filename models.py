@@ -40,7 +40,7 @@ class MapeoCanal(Base):
     __tablename__ = "mapeo_canal"
     __table_args__ = (UniqueConstraint("tipo", "valor", name="uq_mapeo_tipo_valor"),)
     id = Column(Integer, primary_key=True, autoincrement=True)
-    tipo = Column(String(20), nullable=False)        # equipo | etiqueta
+    tipo = Column(String(20), nullable=False)        # cliente (excepcion) | equipo | etiqueta
     valor = Column(String(150), nullable=False)      # nombre tal cual en Odoo (se compara en mayusculas)
     canal = Column(String(80), nullable=False)
     prioridad = Column(Integer, default=0)           # mayor gana si un cliente trae varias etiquetas
@@ -90,6 +90,8 @@ class Venta(Base):
     cantidad = Column(Float, nullable=False, default=0)
     monto = Column(Float, nullable=False, default=0)
     vendedor = Column(String(150))                   # vendedor del pedido (Odoo: sale.order.user_id)
+    equipo = Column(String(150))                     # Odoo: equipo de ventas del pedido (para reasignar canal sin resincronizar)
+    etiquetas = Column(String(500))                  # Odoo: etiquetas del cliente, separadas por " | "
 
 
 class StockFoto(Base):

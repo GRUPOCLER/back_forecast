@@ -22,13 +22,29 @@ async def _canales(db) -> dict:
     return {norm(c.nombre): c.nombre for c in (await db.execute(select(Canal))).scalars()}
 
 
+SEP_ETIQUETAS = " | "
+
+
+def unir_etiquetas(etiquetas) -> str | None:
+    t = [str(x).strip() for x in (etiquetas or []) if str(x).strip()]
+    return SEP_ETIQUETAS.join(sorted(set(t)))[:500] or None
+
+
+def separar_etiquetas(texto) -> list:
+    return [x for x in (texto or "").split(SEP_ETIQUETAS) if x]
+
+
 async def resolutor_canal(db):
-    """Funcion (equipo, etiquetas) -> canal, segun la tabla de mapeo. Equipo de ventas gana sobre etiqueta."""
-    reglas = list((await db.execute(select(MapeoCanal).order_by(MapeoCanal.prioridad.desc()))).scalars())
+    """Funcion (equipo, etiquetas, cliente) -> canal. Orden: excepcion por cliente > equipo de ventas > etiqueta del
+    cliente (la de mayor prioridad; si empatan, la primera en orden alfabetico) > SIN CANAL."""
+    reglas = list((await db.execute(select(MapeoCanal).order_by(MapeoCanal.prioridad.desc(), MapeoCanal.valor))).scalars())
+    por_cliente = {norm(r.valor): r.canal for r in reglas if r.tipo == "cliente"}
     por_equipo = {norm(r.valor): r.canal for r in reglas if r.tipo == "equipo"}
     por_etiqueta = [(norm(r.valor), r.canal) for r in reglas if r.tipo == "etiqueta"]
 
-    def resolver(equipo, etiquetas):
+    def resolver(equipo, etiquetas, cliente=None):
+        if cliente and norm(cliente) in por_cliente:
+            return por_cliente[norm(cliente)]
         if equipo and norm(equipo) in por_equipo:
             return por_equipo[norm(equipo)]
         tn = {norm(t) for t in etiquetas or []}
@@ -77,7 +93,7 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
         filas, errores = [], []
         for v in ventas:
             if erp == "ODOO":
-                canal = resolver(v.get("equipo"), v.get("etiquetas"))
+                canal = resolver(v.get("equipo"), v.get("etiquetas"), v.get("cliente"))
             else:
                 canal = canales.get(norm(v["canal"]))
                 if not canal:
@@ -87,7 +103,8 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
             filas.append({"erp_origen": erp, "ref_origen": v["ref"][:80], "fecha": v["fecha"], "periodo": periodo(v["fecha"]),
                           "sku": sku_de(v["sku_origen"]), "canal": canal, "almacen": (v.get("almacen") or "")[:80],
                           "cliente": (v.get("cliente") or "")[:200], "documento": (v.get("documento") or "")[:80],
-                          "cantidad": v["cantidad"], "monto": v["monto"], "vendedor": (v.get("vendedor") or "")[:150] or None})
+                          "cantidad": v["cantidad"], "monto": v["monto"], "vendedor": (v.get("vendedor") or "")[:150] or None,
+                          "equipo": (v.get("equipo") or "")[:150] or None, "etiquetas": unir_etiquetas(v.get("etiquetas"))})
         if errores:
             raise ErrorCarga("Hay canales que no existen en el catálogo. No se guardó nada.", errores)
         if erp == "ODOO":

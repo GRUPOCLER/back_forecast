@@ -44,27 +44,41 @@ async def mapeo(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura
 
 @router.post("/mapeo")
 async def guardar_mapeo(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
-    tipo, valor, canal = body.get("tipo"), str(body.get("valor", "")).strip(), str(body.get("canal", "")).strip()
-    if tipo not in ("equipo", "etiqueta") or not valor or not canal:
-        raise HTTPException(400, "Tipo (equipo o etiqueta), valor y canal son obligatorios.")
-    if not (await db.execute(select(Canal).where(Canal.nombre == canal))).scalar_one_or_none():
-        raise HTTPException(400, "El canal no existe. Créalo primero.")
-    m = (await db.execute(select(MapeoCanal).where(MapeoCanal.tipo == tipo, MapeoCanal.valor == valor))).scalar_one_or_none()
-    if not m:
-        m = MapeoCanal(tipo=tipo, valor=valor, canal=canal)
-        db.add(m)
-    m.canal, m.prioridad = canal, int(body.get("prioridad") or 0)
-    await db.commit()
-    await bitacora(db, u.usuario, "mapeo", f"{tipo} {valor} -> {canal}")
-    return {"ok": True}
+    """Compatibilidad: crea o cambia una regla y la aplica a las ventas ya cargadas."""
+    return await guardar_regla(body, db, u)
 
 
 @router.delete("/mapeo/{mid}")
 async def borrar_mapeo(mid: int, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
-    await db.execute(delete(MapeoCanal).where(MapeoCanal.id == mid))
-    await db.commit()
-    await bitacora(db, u.usuario, "mapeo_borrado", str(mid))
-    return {"ok": True}
+    from services import canales
+    m = await db.get(MapeoCanal, mid)
+    if m:
+        await canales.guardar_regla(db, m.tipo, m.valor, None)
+    r = await canales.reaplicar(db)
+    await bitacora(db, u.usuario, "mapeo_borrado", f"{mid}; {r['lineas_movidas']} líneas reasignadas")
+    return {"ok": True, **r}
+
+
+@router.get("/canales/mapa")
+async def mapa_canales(meses: int = 24, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+    """Vista unica para asignar canales: equipos, etiquetas, clientes sin canal, conflictos, excepciones y cobertura."""
+    from services import canales
+    return await canales.mapa(db, max(3, min(60, meses)))
+
+
+@router.put("/canales/regla")
+async def guardar_regla(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(planeacion)):
+    """{tipo: cliente|equipo|etiqueta, valor, canal (vacio = quitar), prioridad}. Se aplica de inmediato a las ventas
+    de Odoo ya cargadas (no hace falta volver a sincronizar)."""
+    from services import canales
+    tipo, valor, canal = body.get("tipo"), str(body.get("valor", "")).strip(), str(body.get("canal") or "").strip() or None
+    try:
+        await canales.guardar_regla(db, tipo, valor, canal, int(body.get("prioridad") or 0))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    r = await canales.reaplicar(db)
+    await bitacora(db, u.usuario, "mapeo", f"{tipo} '{valor}' -> {canal or 'sin regla'}; {r['lineas_movidas']} líneas reasignadas")
+    return {"ok": True, **r}
 
 
 @router.get("/odoo/valores")
