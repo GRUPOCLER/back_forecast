@@ -18,7 +18,7 @@ TIPO_CAMBIO = float(os.getenv("IA_TIPO_CAMBIO", "18.5"))
 PRECIO_ENTRADA = float(os.getenv("IA_PRECIO_ENTRADA_USD", "0.10"))
 PRECIO_SALIDA = float(os.getenv("IA_PRECIO_SALIDA_USD", "0.50"))
 MAX_VUELTAS = 6
-MAX_TOKENS = 1500
+MAX_TOKENS = int(os.getenv("IA_MAX_TOKENS", "8000"))   # cubre el razonamiento interno (thinking) + la respuesta
 _TRANSPORT = None   # solo pruebas
 
 SISTEMA = """<rol>
@@ -201,12 +201,20 @@ async def ejecutar(nombre: str, args: dict, db: AsyncSession, u: Usuario) -> dic
     return {"error": f"Herramienta desconocida: {nombre}"}
 
 
-async def _llamar(mensajes: list) -> dict:
-    async with httpx.AsyncClient(timeout=90, transport=_TRANSPORT) as c:
+CIERRE = ("Con los datos que ya consultaste, responde ahora al usuario en español, breve y con cifras. "
+          "No llames más herramientas; si falta algún dato, dilo.")
+
+
+async def _llamar(mensajes: list, sin_herramientas: bool = False) -> dict:
+    """Los modelos recientes razonan antes de responder (thinking adaptativo) y ese razonamiento cuenta dentro de
+    max_tokens; por eso el limite es amplio. No se envia temperature (el modelo la rechaza)."""
+    cuerpo = {"model": MODELO, "max_tokens": MAX_TOKENS, "system": SISTEMA, "tools": HERRAMIENTAS, "messages": mensajes}
+    if sin_herramientas:
+        cuerpo["tool_choice"] = {"type": "none"}
+    async with httpx.AsyncClient(timeout=120, transport=_TRANSPORT) as c:
         r = await c.post("https://api.anthropic.com/v1/messages",
                          headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                         json={"model": MODELO, "max_tokens": MAX_TOKENS, "system": SISTEMA,
-                               "tools": HERRAMIENTAS, "messages": mensajes})
+                         json=cuerpo)
     if r.status_code >= 400:
         try:
             msg = r.json().get("error", {}).get("message", r.text)
@@ -247,6 +255,7 @@ async def conversar(db: AsyncSession, u: Usuario, historial: list, contexto: dic
     t_in = t_out = 0
     acciones = []
     texto = ""
+    motivo = None
     for _ in range(MAX_VUELTAS):
         resp = await _llamar(mensajes)
         uso = resp.get("usage", {})
@@ -255,7 +264,8 @@ async def conversar(db: AsyncSession, u: Usuario, historial: list, contexto: dic
         bloques = resp.get("content", [])
         texto = "".join(b.get("text", "") for b in bloques if b.get("type") == "text")
         llamadas = [b for b in bloques if b.get("type") == "tool_use"]
-        if resp.get("stop_reason") != "tool_use" or not llamadas:
+        motivo = resp.get("stop_reason")
+        if motivo != "tool_use" or not llamadas:
             break
         mensajes.append({"role": "assistant", "content": bloques})
         resultados = []
@@ -268,9 +278,31 @@ async def conversar(db: AsyncSession, u: Usuario, historial: list, contexto: dic
             resultados.append({"type": "tool_result", "tool_use_id": b["id"], "content": json.dumps(res, ensure_ascii=False, default=str)[:30000]})
         mensajes.append({"role": "user", "content": resultados})
     else:
-        texto = texto or "La consulta requirió demasiados pasos. Intenta una pregunta más concreta."
+        motivo = "max_vueltas"
+    if not texto.strip() and motivo != "refusal":
+        # se acabo el espacio en el razonamiento o en las vueltas sin texto: una llamada mas, sin herramientas,
+        # para que resuma con lo que ya consulto (asi no se pierde lo gastado)
+        print(f"[ia] respuesta vacia (stop_reason={motivo}); se pide el cierre", flush=True)
+        ult = mensajes[-1]
+        if ult["role"] == "user":
+            cont = ult["content"] if isinstance(ult["content"], list) else [{"type": "text", "text": ult["content"]}]
+            mensajes[-1] = {"role": "user", "content": cont + [{"type": "text", "text": CIERRE}]}
+        else:
+            mensajes.append({"role": "user", "content": CIERRE})
+        try:
+            resp = await _llamar(mensajes, sin_herramientas=True)
+            uso = resp.get("usage", {})
+            t_in += int(uso.get("input_tokens", 0))
+            t_out += int(uso.get("output_tokens", 0))
+            texto = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+            motivo = resp.get("stop_reason")
+        except RuntimeError as e:
+            print(f"[ia] fallo el cierre: {e}", flush=True)
+    if not texto.strip():
+        texto = ("No pude armar la respuesta con los datos consultados. Intenta una pregunta más concreta (un SKU o un canal)."
+                 if motivo != "refusal" else "No puedo ayudar con esa solicitud.")
     costo = t_in / 1e6 * PRECIO_ENTRADA + t_out / 1e6 * PRECIO_SALIDA
     db.add(UsoIA(usuario=u.usuario, periodo=periodo(hoy()), modelo=MODELO, tokens_entrada=t_in, tokens_salida=t_out, costo_usd=costo,
                  pregunta=str(historial[-1].get("texto") or "")[:300]))
     await db.commit()
-    return {"texto": texto.strip() or "(sin respuesta)", "acciones": acciones, "costo_mxn": round(costo * TIPO_CAMBIO, 4)}
+    return {"texto": texto.strip(), "acciones": acciones, "costo_mxn": round(costo * TIPO_CAMBIO, 4)}

@@ -108,6 +108,11 @@ def handler_ia(req):
         else:
             uso = {"type": "tool_use", "id": "t1", "name": "consultar_stock_compra", "input": {"sku": "SEM-100"}}
         return httpx.Response(200, json={"content": [{"type": "text", "text": "Consulto."}, uso], "stop_reason": "tool_use", "usage": {"input_tokens": 3000, "output_tokens": 100}})
+    if cuerpo.get("tool_choice", {}).get("type") == "none":
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "Cierre con datos."}], "stop_reason": "end_turn", "usage": {"input_tokens": 4000, "output_tokens": 200}})
+    if "explicar_producto" in json.dumps(cuerpo["messages"][-2]["content"], default=str):
+        # simula que el razonamiento se comio max_tokens y no hubo texto
+        return httpx.Response(200, json={"content": [{"type": "thinking", "thinking": "", "signature": "x"}], "stop_reason": "max_tokens", "usage": {"input_tokens": 5000, "output_tokens": 8000}})
     resultado = json.loads(ultimo["content"][0]["content"])
     return httpx.Response(200, json={"content": [{"type": "text", "text": "Respuesta: " + json.dumps(resultado)[:80]}], "stop_reason": "end_turn",
                                      "usage": {"input_tokens": 5000, "output_tokens": 300}})
@@ -281,6 +286,8 @@ async def main():
             r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Tiene temporada?"}], "contexto": {"pantalla": "Forecast", "sku": "SEM-100"}})
             d = r.json()
             ok(d["acciones"][0]["herramienta"] == "explicar_producto" and d["acciones"][0]["ok"], "IA explica tendencia y temporada")
+            ok(d["texto"] == "Cierre con datos." and llamadas_ia[-1].get("tool_choice") == {"type": "none"}, f"si se acaba max_tokens sin texto, pide el cierre: {d['texto']}")
+            ok(all("temperature" not in x for x in llamadas_ia), "no se envia temperature")
             ok("<contexto_pantalla>" in llamadas_ia[n0]["messages"][-1]["content"] and "SEM-100" in llamadas_ia[n0]["messages"][-1]["content"], "IA recibe la pantalla que ve el usuario")
             r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Qué vendedor vendió de más?"}]})
             d = r.json()
