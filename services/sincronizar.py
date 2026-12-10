@@ -210,4 +210,7 @@ async def sincronizar_odoo(db: AsyncSession, usuario: str, meses: int = 48, part
         datos["seguridad"], p = await oc.seguridad()
         prods += p
     datos["productos"] = prods
-    return await guardar(db, "ODOO", datos, hoy(), usuario, desde=desde)
+    r = await guardar(db, "ODOO", datos, hoy(), usuario, desde=desde)
+    if "ventas" in partes:
+        r["ventas_excluidas"] = oc.ULTIMA_EXCLUSION   # que se dejo fuera y por que (servicios, no inventariables, categorias...)
+    return r

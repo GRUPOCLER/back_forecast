@@ -42,6 +42,10 @@ async def historia(db: AsyncSession, hasta: str = None, meses: int = MESES_HISTO
         series[(s, c)][pos[p]] += float(cant or 0)
         if p >= doce:
             montos[s] += float(monto or 0)
+    for y in series.values():   # un mes con mas devoluciones que ventas cuenta como cero, no como demanda negativa
+        for i, v in enumerate(y):
+            if v < 0:
+                y[i] = 0.0
     qp = select(VentaPerdida.sku, VentaPerdida.canal, VentaPerdida.periodo, func.sum(VentaPerdida.cantidad)).where(
         and_(VentaPerdida.tipo == "perdida", VentaPerdida.periodo >= desde, VentaPerdida.periodo <= hasta))
     if sku:
