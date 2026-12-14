@@ -165,7 +165,8 @@ async def guardar(db: AsyncSession, erp: str, datos: dict, corte: date, usuario:
         if oc:
             await db.execute(insert(OcAbierta), [{"erp_origen": erp, "referencia": (o.get("referencia") or "")[:80], "sku": sku_de(o["sku_origen"]),
                                                   "almacen": (o.get("almacen") or "")[:80], "cantidad_pendiente": o["cantidad_pendiente"],
-                                                  "fecha_esperada": o.get("fecha_esperada"), "proveedor": (o.get("proveedor") or "")[:200], "corte": corte} for o in oc])
+                                                  "fecha_esperada": o.get("fecha_esperada"), "proveedor": (o.get("proveedor") or "")[:200], "corte": corte,
+                                                  "tipo": o.get("tipo") or "firme", "fecha_orden": o.get("fecha_orden")} for o in oc])
         resumen["oc"] = len(oc)
 
     ss = datos.get("seguridad")

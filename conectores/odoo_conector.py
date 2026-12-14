@@ -32,7 +32,7 @@ CAMPOS = {
     "res.partner": ["category_id"],
     "stock.quant": ["product_id", "location_id", "quantity", "reserved_quantity"],
     "stock.location": ["warehouse_id", "usage"],
-    "purchase.order.line": ["order_id", "product_id", "product_qty", "qty_received", "date_planned", "date_order", "partner_id", "display_type"],
+    "purchase.order.line": ["order_id", "product_id", "product_qty", "qty_received", "date_planned", "date_order", "partner_id", "display_type", "state"],
     "stock.warehouse.orderpoint": ["product_id", "warehouse_id", "product_min_qty", "product_max_qty", "trigger"],
     "product.product": ["default_code", "name", "categ_id", "standard_price", "lst_price", "product_tmpl_id", "type", "is_storable", "sale_ok"],
     "account.move.line": ["move_id", "product_id", "quantity", "price_subtotal", "display_type", "date"],
@@ -239,7 +239,7 @@ async def stock() -> tuple:
 
 
 async def oc_abiertas() -> tuple:
-    lineas = await _todo("purchase.order.line", [["order_id.state", "in", ["purchase", "done"]], ["display_type", "=", False]],
+    lineas = await _todo("purchase.order.line", [["order_id.state", "in", ["draft", "sent", "to approve", "purchase", "done"]], ["display_type", "=", False]],
                          CAMPOS["purchase.order.line"])
     prods = await productos_por_id([_m2o(l["product_id"])[0] for l in lineas])
     out = []
@@ -248,15 +248,17 @@ async def oc_abiertas() -> tuple:
         prod = prods.get(_m2o(l["product_id"])[0])
         if not prod:
             continue
-        # ultima compra del producto (de las mismas lineas, sin otra consulta)
+        firme = l.get("state") in ("purchase", "done")
+        # ultima compra del producto (de las mismas lineas, sin otra consulta): solo ordenes en firme
         f = fecha(l.get("date_order") or l.get("date_planned"))
-        if f and (not prod.get("ultima_compra") or f > prod["ultima_compra"]):
+        if firme and f and (not prod.get("ultima_compra") or f > prod["ultima_compra"]):
             prod["ultima_compra"], prod["ultima_compra_cant"] = f, float(l.get("product_qty") or 0)
             prod["ultima_compra_proveedor"] = str(_m2o(l.get("partner_id"))[1] or "")[:150]
         if pend <= 0:
             continue
         out.append({"referencia": _m2o(l["order_id"])[1], "sku_origen": prod["sku"], "almacen": "",
-                    "cantidad_pendiente": pend, "fecha_esperada": fecha(l.get("date_planned")), "proveedor": _m2o(l.get("partner_id"))[1]})
+                    "cantidad_pendiente": pend, "fecha_esperada": fecha(l.get("date_planned")), "proveedor": _m2o(l.get("partner_id"))[1],
+                    "tipo": "firme" if firme else "cotizacion", "fecha_orden": fecha(l.get("date_order"))})
     return out, _limpiar(prods)
 
 

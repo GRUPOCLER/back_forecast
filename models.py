@@ -120,6 +120,8 @@ class OcAbierta(Base):
     fecha_esperada = Column(Date)
     proveedor = Column(String(200))
     corte = Column(Date)
+    tipo = Column(String(12), default="firme")      # firme (OC confirmada) | cotizacion (RFQ borrador/enviada/por aprobar)
+    fecha_orden = Column(Date)
 
 
 class StockSeguridad(Base):

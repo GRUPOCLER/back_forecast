@@ -81,8 +81,10 @@ async def _llegadas(db, skus=None) -> dict:
     if skus:
         q = q.where(OcAbierta.sku.in_(list(skus)))
     p0 = periodo(hoy())
+    from services import politica
+    par = await politica.leer(db)
     for o in (await db.execute(q)).scalars():
-        pend = float(o.cantidad_pendiente or 0)
+        pend = politica.cantidad_en_camino(o, par, hoy())
         if pend <= 0:
             continue
         per = periodo(o.fecha_esperada) if o.fecha_esperada else p0
@@ -119,7 +121,7 @@ async def detalle(db, sku: str, canales=None, factor: float = 1.0, canal_factor:
         return {"sku": sku, "sin_datos": True}
     d = por.get(sku)
     ss, lt = _umbral(f), float(f["lead_time_meses"] or 3.5)
-    out = {"sku": sku, "descripcion": f["descripcion"], "stock_hoy": f["disponible"], "en_camino": f["en_camino"], "stock_seguridad": ss,
+    out = {"sku": sku, "descripcion": f["descripcion"], "stock_hoy": f["disponible"], "en_camino": f["en_camino"], "en_camino_cotizado": f.get("en_camino_cotizado", 0), "stock_seguridad": ss,
            "fuente_ss": "odoo" if f["stock_seguridad"] else "politica", "lead_time_meses": lt, "factor": factor, "canal_factor": canal_factor,
            "periodos": periodos, "escenarios": {}, "canales": []}
     if not d:

@@ -33,9 +33,11 @@ PARAMETROS = {
     "tolerancia_sobreinventario": (0.20, "% sobre el máximo", "Arriba del máximo más esta tolerancia, el SKU se marca como sobreinventario."),
     "rentabilidad_minima": (1.0, "veces", "Margen anual / costo de almacenar. Abajo de esto, guardar el SKU se come su margen."),
     "rentabilidad_clara": (3.0, "veces", "Desde aquí el SKU es claramente rentable; entre el mínimo y este valor es marginal."),
+    "cotizacion_peso": (1.0, "% de la cantidad", "Cuánto de las cotizaciones de compra (RFQ sin confirmar) se cuenta como mercancía en camino. 100 % = todo; 0 % = solo OC en firme."),
+    "cotizacion_dias_max": (90.0, "días", "Una cotización más vieja que esto se ignora (se considera abandonada)."),
     "costo_ordenar": (578.0, "MXN por orden", "Referencia informativa (no cambia la compra sugerida)."),
 }
-PORCENTAJES = {"tasa_mantener", "ns_piso", "ns_techo", "tolerancia_sobreinventario"}
+PORCENTAJES = {"cotizacion_peso", "tasa_mantener", "ns_piso", "ns_techo", "tolerancia_sobreinventario"}
 
 ESTADOS = {
     "quiebre": ("Quiebre: ordenar ya", "Existencia en cero con demanda activa. Se está perdiendo venta hoy."),
@@ -131,3 +133,13 @@ def calcular(*, d: float, sigma_d: float, fuente_sigma: str, lt: float, costo: f
             "margen_unitario": round(cu, 2) if cu is not None else None, "criticidad": crit,
             "costo_almacenar_anual": round(costo_almacenar, 2), "margen_anual": round(margen_anual, 2) if margen_anual is not None else None,
             "rentabilidad": round(ratio, 2) if ratio is not None else None, "veredicto": veredicto}
+
+
+def cantidad_en_camino(o, p: dict, hoy_) -> float:
+    """Piezas pendientes de una linea de compra. Las cotizaciones cuentan segun cotizacion_peso y hasta cotizacion_dias_max de antiguedad."""
+    pend = float(o.cantidad_pendiente or 0)
+    if (getattr(o, "tipo", None) or "firme") == "firme":
+        return pend
+    if o.fecha_orden and (hoy_ - o.fecha_orden).days > p.get("cotizacion_dias_max", 90):
+        return 0.0
+    return pend * float(p.get("cotizacion_peso", 1.0))

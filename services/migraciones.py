@@ -13,6 +13,8 @@ COLUMNAS = [
     ("productos", "multiplo", "FLOAT"),
     ("productos", "criticidad", "FLOAT"),
     ("ventas", "vendedor", "VARCHAR(150)"),
+    ("oc_abiertas", "tipo", "VARCHAR(12)"),
+    ("oc_abiertas", "fecha_orden", "DATE"),
     ("productos", "ultima_compra", "DATE"),
     ("productos", "ultima_compra_cant", "FLOAT"),
     ("productos", "ultima_compra_proveedor", "VARCHAR(150)"),

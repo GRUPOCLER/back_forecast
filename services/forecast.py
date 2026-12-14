@@ -234,9 +234,14 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
     camino, camino_pronto = defaultdict(float), defaultdict(float)
     primera_llegada = {}
     limite_pronto = hoy() + timedelta(days=45)
+    from services import politica
+    par_oc = await politica.leer(db)
+    camino_cot = defaultdict(float)
     for o in (await db.execute(select(OcAbierta))).scalars():
-        pend = float(o.cantidad_pendiente or 0)
+        pend = politica.cantidad_en_camino(o, par_oc, hoy())
         camino[o.sku] += pend
+        if o.tipo == "cotizacion":
+            camino_cot[o.sku] += pend
         if o.fecha_esperada and o.fecha_esperada <= limite_pronto:
             camino_pronto[o.sku] += pend
         if pend > 0:
@@ -327,7 +332,7 @@ async def _requerimiento(db: AsyncSession, sku: str = None, factor: float = 1.0,
                           if camino_pronto.get(s) else "Revisar traspaso entre almacenes; si no hay, compra urgente.")
         p = prods.get(s)
         filas.append({"sku": s, "descripcion": p.descripcion if p else "", "disponible": round(disp, 2), "stock_seguridad": round(ssv, 2),
-                      "en_camino": round(cam, 2), "en_camino_45_dias": round(camino_pronto.get(s, 0.0), 2),
+                      "en_camino": round(cam, 2), "en_camino_cotizado": round(camino_cot.get(s, 0.0), 2), "en_camino_45_dias": round(camino_pronto.get(s, 0.0), 2),
                       "demanda_mensual": round(prom, 2), "demanda_cobertura": round(dem_cob, 2), "punto_reorden": round(pr, 2),
                       "linea_demanda": round(lin_dem, 2), "linea_urgente": round(urgente, 2), "total": round(lin_dem + urgente, 2),
                       "monto_estimado": round((lin_dem + urgente) * (p.costo if p and p.costo else 0), 2),

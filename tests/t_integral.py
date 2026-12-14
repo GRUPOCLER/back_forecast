@@ -72,7 +72,9 @@ def handler(req):
         "stock.quant": [{"id": 1, "product_id": [1, "x"], "location_id": [5, "PT/Stock"], "quantity": 8, "reserved_quantity": 3},
                         {"id": 2, "product_id": [2, "x"], "location_id": [5, "PT/Stock"], "quantity": 100, "reserved_quantity": 0}],
         "purchase.order.line": [{"id": 1, "order_id": [1, "P0001"], "product_id": [1, "x"], "product_qty": 30, "qty_received": 10,
-                                 "date_planned": "2027-03-01 00:00:00", "date_order": "2026-11-20 10:00:00", "partner_id": [9, "Proveedor Corea"], "display_type": False}],
+                                 "date_planned": "2027-03-01 00:00:00", "date_order": "2026-11-20 10:00:00", "partner_id": [9, "Proveedor Corea"], "display_type": False, "state": "purchase"},
+                                {"id": 2, "order_id": [2, "P0002"], "product_id": [1, "x"], "product_qty": 20, "qty_received": 0,
+                                 "date_planned": "2027-02-01 00:00:00", "date_order": "2026-12-01 10:00:00", "partner_id": [9, "Proveedor Corea"], "display_type": False, "state": "draft"}],
         "stock.warehouse.orderpoint": [{"id": 1, "product_id": [1, "x"], "warehouse_id": [1, "Paso del Toro"], "product_min_qty": 10,
                                         "product_max_qty": 60, "trigger": "manual"}],
         "crm.team": [{"id": 7, "name": "Mayoreo Equipos"}], "res.partner.category": [{"id": 3, "name": "ZONA NORTE"}],
@@ -166,7 +168,7 @@ async def main():
             r = await c.post("/api/cargas/odoo?meses=36", headers=H)
             ok(r.status_code == 200, f"sincronizar Odoo {r.text[:200]}")
             s = r.json()
-            ok(s["ventas"] > 50 and s["stock"] == 2 and s["oc"] == 1 and s["seguridad"] == 1, "sincronizacion trae ventas, stock, OC y seguridad")
+            ok(s["ventas"] > 50 and s["stock"] == 2 and s["oc"] == 2 and s["seguridad"] == 1, "sincronizacion trae ventas, stock, OC y seguridad")
             ok(s["sin_canal"] == 0, "todas las ventas con canal por equipo")
             ex = s.get("ventas_excluidas", {})
             ok(ex.get("fuente") == "facturas" and ex.get("servicio", {}).get("lineas") == 1 and ex.get("no_comercializable", {}).get("ejemplos") == ["AF-CAMIONETA"] and ex.get("categoria_excluida", {}).get("ejemplos") == ["MONTACARGAS-01"],
@@ -263,9 +265,9 @@ async def main():
             # ---- requerimiento de compra (ejemplo del usuario) ----
             req = (await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]
             # disponible = 8 - 3 reservado = 5; SS = 10; en camino = 20
-            ok(req["disponible"] == 5 and req["stock_seguridad"] == 10 and req["en_camino"] == 20, "stock, SS y OC del SKU")
+            ok(req["disponible"] == 5 and req["stock_seguridad"] == 10 and req["en_camino"] == 40 and req["en_camino_cotizado"] == 20, "stock, SS y OC (firme 20 + cotizacion 20) del SKU")
             ok(req["linea_urgente"] == 0, "la OC en camino cubre el faltante de SS")
-            ok(abs(req["total"] - max(0, req["demanda_cobertura"] + 10 - 5 - 20)) < 0.01, "total = demanda + SS - disponible - en camino")
+            ok(abs(req["total"] - max(0, req["demanda_cobertura"] + 10 - 5 - 40)) < 0.01, "total = demanda + SS - disponible - en camino")
             ok(req["semaforo"] == "en_seguridad", "semaforo en seguridad")
             ok(req["ss_sugerido"] > 0 and req["ss_evaluacion"] in ("bajo", "adecuado", "alto") and 0.8 <= req["nivel_servicio"] <= 0.995, f"stock de seguridad sugerido {req['ss_sugerido']} ({req['ss_evaluacion']})")
             pol = req["politica"]
@@ -299,8 +301,15 @@ async def main():
             hi = (await c.get(f"/api/forecast/proyeccion?sku={sk}&factor=2", headers=H)).json()
             ok(sum(x["demanda"] for x in hi["escenarios"]["esperado"]["serie"]) > sum(x["demanda"] for x in dt["escenarios"]["esperado"]["serie"]), "proyeccion: simular demanda al 200 %")
             ok((await c.get("/api/forecast/proyeccion?sku=X&factor=9", headers=H)).status_code == 400, "proyeccion: valida factor")
+            await c.put("/api/admin/parametros", headers=H, json={"cotizacion_peso": 0.5})
+            ok((await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]["en_camino"] == 30, "cotizaciones al 50 %: 20 firmes + 10")
+            await c.put("/api/admin/parametros", headers=H, json={"cotizacion_peso": 0})
+            ok((await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]["en_camino"] == 20, "cotizaciones al 0 %: solo OC en firme")
+            await c.put("/api/admin/parametros", headers=H, json={"cotizacion_peso": 1, "cotizacion_dias_max": 5})
+            ok((await c.get("/api/forecast/compras?sku=SEM-100", headers=H)).json()["filas"][0]["en_camino"] == 20, "cotizacion vieja (mas de 5 dias) se ignora")
+            await c.put("/api/admin/parametros", headers=H, json={"cotizacion_peso": 1, "cotizacion_dias_max": 90})
             pr = (await c.get("/api/admin/parametros", headers=H)).json()
-            ok(len(pr) == 11 and any(x["clave"] == "tasa_mantener" for x in pr), "parametros de la politica")
+            ok(len(pr) == 13 and any(x["clave"] == "tasa_mantener" for x in pr), "parametros de la politica")
             r = await c.put("/api/admin/parametros", headers=H, json={"ns_piso": 0.99, "ns_techo": 0.9})
             ok(r.status_code == 400, "valida piso > techo")
             r = await c.put("/api/admin/parametros", headers=H, json={"tasa_mantener": 0.5})
