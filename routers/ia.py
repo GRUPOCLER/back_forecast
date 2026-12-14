@@ -63,3 +63,48 @@ async def sugerir_proyeccion(body: dict, db: AsyncSession = Depends(get_db), u: 
         return await cache.memo(clave, lambda: ia.sugerir_proyeccion(db, u, x))
     except RuntimeError as e:
         raise HTTPException(502, str(e))
+
+
+@router.post("/comentar")
+async def comentar(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """CLERbot comenta dentro de la pantalla (Stock proyectado, Compras). El sistema arma el resumen; la IA solo lo interpreta.
+    Se guarda en cache (y no se vacia con cada escritura) para que abrir la pantalla muchas veces no gaste el presupuesto."""
+    pantalla = str(body.get("pantalla") or "")
+    if pantalla not in ("proyeccion", "compras"):
+        raise HTTPException(400, "Pantalla no soportada.")
+    try:
+        factor = float(body.get("factor") or 1.0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Factor inválido.")
+    canal = str(body.get("canal_factor") or "")
+    if not 0 <= factor <= 5:
+        raise HTTPException(400, "El factor debe estar entre 0 y 5.")
+    if canal and not puede_canal(u, canal):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+    canales = canales_de(u)
+
+    async def armar():
+        if pantalla == "proyeccion":
+            r = await proyeccion.resumen(db, canales=canales, factor=factor, canal_factor=canal or None)
+            datos = {"hoy": r["hoy"], "conteo": r["conteo"], "factor": factor, "canal_simulado": canal or None,
+                     "mas_urgentes": [{"sku": f["sku"], "descripcion": f["descripcion"][:60], "estado": f["estado"], "stock_hoy": f["stock_hoy"], "en_camino": f["en_camino"],
+                                       "venta_mensual": f["demanda_mensual"], "ordenar_esperado": f["esperado"]["ordenar"], "cero_esperado": f["esperado"]["cero"],
+                                       "ordenar_si_sube": f["alto"]["ordenar"], "grupo": f.get("cuadrante")} for f in r["filas"][:12]]}
+        else:
+            from services import forecast
+            r = await forecast.requerimiento(db, factor=factor, canal_factor=canal or None)
+            filas = [f for f in r["filas"] if f["politica"]["estado"] in ("quiebre", "urge_anticipar", "critico", "ordenar")]
+            filas.sort(key=lambda f: (f.get("cuadrante") != "estrella", -f["politica"]["valor_compra"]))
+            conteo = {}
+            for f in r["filas"]:
+                conteo[f["politica"]["estado"]] = conteo.get(f["politica"]["estado"], 0) + 1
+            datos = {"conteo_por_estado": conteo, "factor": factor, "canal_simulado": canal or None,
+                     "prioridad": [{"sku": f["sku"], "descripcion": f["descripcion"][:60], "estado": f["politica"]["estado"], "grupo": f.get("cuadrante"),
+                                    "disponible": f["disponible"], "en_camino": f["en_camino"], "compra_sugerida": f["politica"]["compra_sugerida"],
+                                    "valor_compra": f["politica"]["valor_compra"]} for f in filas[:12]]}
+        return await ia.comentar_pantalla(db, u, pantalla, datos)
+    clave = f"ia_com|{pantalla}|{factor}|{canal}|{hoy().isoformat()}|{sorted(canales) if canales is not None else None}"
+    try:
+        return await cache.memo(clave, armar)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))

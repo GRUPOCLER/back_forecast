@@ -118,6 +118,9 @@ def handler_ia(req):
     cuerpo = json.loads(req.content)
     llamadas_ia.append(cuerpo)
     ultimo = cuerpo["messages"][-1]
+    if isinstance(ultimo["content"], str) and "<resumen>" in ultimo["content"]:
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "- Atender primero SEM-100.\n- Revisar datos."}], "stop_reason": "end_turn",
+                                         "usage": {"input_tokens": 1500, "output_tokens": 100}})
     if isinstance(ultimo["content"], str) and "<proyeccion>" in ultimo["content"]:
         return httpx.Response(200, json={"content": [{"type": "text", "text": "- Ordenar pronto.\n- Riesgo si sube la demanda."}], "stop_reason": "end_turn",
                                          "usage": {"input_tokens": 1800, "output_tokens": 120}})
@@ -366,6 +369,13 @@ async def main():
             await c.post("/api/ia/sugerir-proyeccion", headers=H, json={"sku": "SEM-100"})
             ok(len(llamadas_ia) == n0 + 1, "la sugerencia repetida sale de la cache (no gasta)")
             ok((await c.post("/api/ia/sugerir-proyeccion", headers=H, json={"sku": "SEM-100", "factor": 9})).status_code == 400, "sugerencia valida el factor")
+            for pant in ("proyeccion", "compras"):
+                n2 = len(llamadas_ia)
+                r = await c.post("/api/ia/comentar", headers=H, json={"pantalla": pant})
+                ok(r.status_code == 200 and r.json()["texto"].startswith("- ") and len(llamadas_ia) == n2 + 1, f"CLERbot comenta la pantalla {pant}")
+                await c.post("/api/ia/comentar", headers=H, json={"pantalla": pant})
+                ok(len(llamadas_ia) == n2 + 1, f"comentario de {pant} repetido sale de cache")
+            ok((await c.post("/api/ia/comentar", headers=H, json={"pantalla": "otra"})).status_code == 400, "comentar rechaza pantallas desconocidas")
             n1 = len(llamadas_ia)
             r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Cómo está el stock de SEM-100?"}]})
             d = r.json()
