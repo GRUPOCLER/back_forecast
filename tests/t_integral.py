@@ -118,6 +118,9 @@ def handler_ia(req):
     cuerpo = json.loads(req.content)
     llamadas_ia.append(cuerpo)
     ultimo = cuerpo["messages"][-1]
+    if isinstance(ultimo["content"], str) and "<proyeccion>" in ultimo["content"]:
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "- Ordenar pronto.\n- Riesgo si sube la demanda."}], "stop_reason": "end_turn",
+                                         "usage": {"input_tokens": 1800, "output_tokens": 120}})
     if isinstance(ultimo["content"], str):
         if "temporada" in ultimo["content"]:
             uso = {"type": "tool_use", "id": "t3", "name": "explicar_producto", "input": {"sku": "SEM-100"}}
@@ -356,10 +359,18 @@ async def main():
             ok((await c.get(f"/api/forecast/plan?sku=SEM-100&desde={per}&hasta={per}", headers=H)).json()["filas"][0]["plan"] == 99, "aprobado cambia el plan")
 
             # ---- asistente IA ----
+            n0 = len(llamadas_ia)
+            r = await c.post("/api/ia/sugerir-proyeccion", headers=H, json={"sku": "SEM-100"})
+            ok(r.status_code == 200 and r.json()["texto"].startswith("- ") and len(llamadas_ia) == n0 + 1 and "CLERbot" in llamadas_ia[-1]["system"]
+               and "tools" not in llamadas_ia[-1], "CLERbot sugiere sobre la proyeccion (una llamada, sin herramientas)")
+            await c.post("/api/ia/sugerir-proyeccion", headers=H, json={"sku": "SEM-100"})
+            ok(len(llamadas_ia) == n0 + 1, "la sugerencia repetida sale de la cache (no gasta)")
+            ok((await c.post("/api/ia/sugerir-proyeccion", headers=H, json={"sku": "SEM-100", "factor": 9})).status_code == 400, "sugerencia valida el factor")
+            n1 = len(llamadas_ia)
             r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "¿Cómo está el stock de SEM-100?"}]})
             d = r.json()
             ok(r.status_code == 200 and d["acciones"][0]["herramienta"] == "consultar_stock_compra" and d["texto"].startswith("Respuesta"), "IA consulta herramienta y responde")
-            ok(llamadas_ia[0]["model"] == "claude-haiku-5-5" and "tools" in llamadas_ia[0], "IA usa Haiku 5.5 con herramientas")
+            ok(llamadas_ia[n1]["model"] == "claude-haiku-5-5" and "tools" in llamadas_ia[n1], "IA usa Haiku 5.5 con herramientas")
             r = await c.post("/api/ia/chat", headers=H, json={"mensajes": [{"rol": "usuario", "texto": "Aplica lo de la minuta de hoy"}]})
             borr = (await c.get("/api/ajustes?estado=borrador", headers=H)).json()
             ok(any(x["origen"] == "ia" and x["sku"] == "REF-200" for x in borr), "IA deja ajuste en borrador")

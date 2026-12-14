@@ -61,7 +61,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 # escrituras que no cambian datos de negocio: no hace falta tirar la cache ni recalcular el tablero
-SIN_INVALIDAR = ("/api/auth/", "/api/ia/chat", "/api/cargas/actualizar")
+SIN_INVALIDAR = ("/api/auth/", "/api/ia/chat", "/api/ia/sugerir-proyeccion", "/api/cargas/actualizar")
 
 
 @app.middleware("http")

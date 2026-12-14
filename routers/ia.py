@@ -4,7 +4,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import UsoIA, Usuario
 from auth import lectura, solo_admin
-from services import ia
+from services import ia, proyeccion, cache
+from auth import canales_de, puede_canal
 from services.util import periodo, hoy
 
 router = APIRouter()
@@ -35,3 +36,30 @@ async def uso(db: AsyncSession = Depends(get_db), u: Usuario = Depends(solo_admi
     filas = (await db.execute(select(UsoIA.usuario, func.count(), func.sum(UsoIA.costo_usd)).where(UsoIA.periodo == periodo(hoy()))
                               .group_by(UsoIA.usuario))).all()
     return [{"usuario": a, "consultas": n, "costo_mxn": round(float(c or 0) * ia.TIPO_CAMBIO, 2)} for a, n, c in filas]
+
+
+@router.post("/sugerir-proyeccion")
+async def sugerir_proyeccion(body: dict, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """CLERbot sugiere sobre la proyeccion de stock de un SKU. El calculo lo hace el sistema; la IA solo lo interpreta.
+    Se guarda unos 15 minutos por SKU y escenario para no gastar el presupuesto repitiendo lo mismo."""
+    sku = str(body.get("sku") or "").strip()
+    if not sku:
+        raise HTTPException(400, "Falta el SKU.")
+    try:
+        factor = float(body.get("factor") or 1.0)
+        meses = int(body.get("meses") or 12)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Factor o meses inválidos.")
+    canal = str(body.get("canal_factor") or "")
+    if not 0 <= factor <= 5 or not 3 <= meses <= 24:
+        raise HTTPException(400, "Factor entre 0 y 5 y de 3 a 24 meses.")
+    if canal and not puede_canal(u, canal):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+    x = await proyeccion.detalle(db, sku, canales=canales_de(u), factor=factor, canal_factor=canal or None, horizonte=meses)
+    if x.get("sin_datos") or x.get("sin_pronostico"):
+        return {"texto": "Este SKU no tiene existencia o pronóstico para proyectar.", "costo_mxn": 0}
+    clave = f"ia_sug|{sku}|{factor}|{canal}|{meses}|{x['stock_hoy']}|{hoy().isoformat()}|{sorted(canales_de(u)) if canales_de(u) is not None else None}"
+    try:
+        return await cache.memo(clave, lambda: ia.sugerir_proyeccion(db, u, x))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
