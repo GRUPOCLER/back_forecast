@@ -5,7 +5,7 @@ from database import get_db
 from models import ForecastCorrida, ForecastValor, Producto, Usuario
 from sqlalchemy import func
 from auth import planeacion, lectura, bitacora, canales_de, puede_canal
-from services import forecast
+from services import forecast, proyeccion, cache
 from services.util import sumar_meses, ultimo_mes_cerrado
 
 router = APIRouter()
@@ -180,3 +180,28 @@ async def series(texto: str = "", canal: str = "", abc: str = "", pagina: int = 
             "periodos": [sumar_meses(desde, k) for k in range(12)], "total": total, "pagina": pagina, "por_pagina": por_pagina, "vista": "sku" if por_sku else "canal",
             "series": salida}
 
+
+
+@router.get("/proyeccion")
+async def proyeccion_sku(sku: str, factor: float = 1.0, canal_factor: str = "", meses: int = 12, db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Stock proyectado mes a mes de un SKU: existencia + OC en camino - ventas pronosticadas (bajo/esperado/alto), con fecha de reabasto."""
+    if not 0 <= factor <= 5 or not 3 <= meses <= 24:
+        raise HTTPException(400, "Factor entre 0 y 5 y de 3 a 24 meses.")
+    if canal_factor and not puede_canal(u, canal_factor):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+    return await proyeccion.detalle(db, sku, canales=canales_de(u), factor=factor, canal_factor=canal_factor or None, horizonte=meses)
+
+
+@router.get("/proyeccion/resumen")
+async def proyeccion_resumen(factor: float = 1.0, canal_factor: str = "", texto: str = "", estado: str = "", limite: int = 300,
+                             db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Calendario de reabasto: por SKU, cuando toca ordenar (agota / ordenar ya / ordenar pronto / ok) en cada escenario."""
+    if not 0 <= factor <= 5:
+        raise HTTPException(400, "El factor debe estar entre 0 y 5.")
+    if canal_factor and not puede_canal(u, canal_factor):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+    canales = canales_de(u)
+    clave = f"proyeccion|{factor}|{canal_factor}|{texto}|{sorted(canales) if canales is not None else None}"
+    r = await cache.memo(clave, lambda: proyeccion.resumen(db, canales=canales, factor=factor, canal_factor=canal_factor or None, texto=texto or None))
+    filas = [f for f in r["filas"] if not estado or f["estado"] == estado]
+    return {**{k: v for k, v in r.items() if k != "filas"}, "total_filas": len(filas), "filas": filas[:limite] if limite > 0 else filas}
