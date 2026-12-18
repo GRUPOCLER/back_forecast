@@ -46,7 +46,7 @@ def _agrupar_canales(totales: dict) -> list:
 
 
 async def resumen(db: AsyncSession, canales=None) -> dict:
-    precios = await _precios(db)
+    precio = await forecast.precios_reales(db)
     hasta = ultimo_mes_cerrado()
     # historia real (24 meses) por canal
     periodos_h, series, _ = await forecast.historia(db, hasta=hasta, meses=24)
@@ -57,13 +57,21 @@ async def resumen(db: AsyncSession, canales=None) -> dict:
             continue
         for i, v in enumerate(y):
             hist_canal[canal][i] += v
-            hist_monto[i] += v * precios.get(sku, (0, 0, ""))[0]
+    # pesos reales: lo facturado (neto de notas de credito), no piezas x precio de lista
+    pos_h = {x: i for i, x in enumerate(periodos_h)}
+    hist_monto_canal = defaultdict(lambda: [0.0] * len(periodos_h))
+    qm = select(Venta.canal, Venta.periodo, func.sum(Venta.monto)).where(and_(Venta.periodo >= periodos_h[0], Venta.periodo <= periodos_h[-1])).group_by(Venta.canal, Venta.periodo)
+    for ca, pe, mo in (await db.execute(qm)).all():
+        if (canales is None or ca in canales) and pe in pos_h:
+            hist_monto_canal[ca][pos_h[pe]] += float(mo or 0)
+            hist_monto[pos_h[pe]] += float(mo or 0)
     # plan (12 meses) por canal
     p = await forecast.plan(db, canales=canales, desde=sumar_meses(hasta, 1), hasta=sumar_meses(hasta, 12), limite=500000)
     periodos_p = [sumar_meses(hasta, k) for k in range(1, 13)]
     pos = {x: i for i, x in enumerate(periodos_p)}
     plan_canal = defaultdict(lambda: [0.0] * 12)
     plan_monto = [0.0] * 12
+    plan_monto_canal = defaultdict(lambda: [0.0] * 12)
     forecast_total = [0.0] * 12
     for f in p["filas"]:
         i = pos.get(f["periodo"])
@@ -71,7 +79,9 @@ async def resumen(db: AsyncSession, canales=None) -> dict:
             continue
         plan_canal[f["canal"]][i] += f["plan"] or 0
         forecast_total[i] += f["p50"] or 0
-        plan_monto[i] += (f["plan"] or 0) * precios.get(f["sku"], (0, 0, ""))[0]
+        mp = (f["plan"] or 0) * precio(f["sku"])
+        plan_monto[i] += mp
+        plan_monto_canal[f["canal"]][i] += mp
     tot_canal = {c: sum(v) for c, v in plan_canal.items()}
     grupos = _agrupar_canales(tot_canal)
 
@@ -111,6 +121,7 @@ async def resumen(db: AsyncSession, canales=None) -> dict:
             dif = plan12 - sum(forecast_total)
             lect.append(f"Hay {_n(ajust, 'mes', 'meses')} con ajuste comercial aprobado; en total mueven el plan {'+' if dif >= 0 else ''}{_fmt(dif)} piezas contra el forecast estadístico.")
     return {"corrida": p["corrida"], "canales": grupos, "historia": apilar(hist_canal, periodos_h), "plan": apilar(plan_canal, periodos_p),
+            "historia_pesos": apilar(hist_monto_canal, periodos_h), "plan_pesos": apilar(plan_monto_canal, periodos_p),
             "monto_historia": [{"periodo": a, "monto": round(b, 2)} for a, b in zip(periodos_h, hist_monto)],
             "monto_plan": [{"periodo": a, "monto": round(b, 2)} for a, b in zip(periodos_p, plan_monto)],
             "totales": {"plan_12m": round(plan12, 1), "real_12m": round(real12, 1), "monto_plan_12m": round(monto_plan12, 2), "monto_real_12m": round(monto_real12, 2),

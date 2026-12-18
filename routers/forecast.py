@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
-from models import ForecastCorrida, ForecastValor, Producto, Usuario
+from models import ForecastCorrida, ForecastValor, Producto, Usuario, Venta
 from sqlalchemy import func
 from auth import planeacion, lectura, bitacora, canales_de, puede_canal
 from services import forecast, proyeccion, cache
@@ -67,8 +67,15 @@ async def serie(sku: str, canal: str = "", db: AsyncSession = Depends(get_db), u
         for k in ("p10", "p50", "p90", "plan"):
             x[k] += f[k] or 0
     explicacion = forecast.explicar(hist, int(periodos[0][5:7]) - 1, periodos) if periodos else None
-    return {"sku": sku, "canal": canal or None, "historia": [{"periodo": a, "demanda": b} for a, b in list(zip(periodos, hist))[-24:]],
-            "plan": sorted(fut.values(), key=lambda x: x["periodo"]), "metodo": p["filas"][0]["metodo"] if p["filas"] else None,
+    precio = (await forecast.precios_reales(db))(sku)
+    pesos_h = await forecast.monto_historia(db, meses=forecast.MESES_HISTORIA, sku=sku, canal=canal or None, canales=permitidos)
+    plan_s = sorted(fut.values(), key=lambda x: x["periodo"])
+    for x in plan_s:     # pesos del plan = piezas x precio real de venta del SKU
+        x["monto"] = round(x["plan"] * precio, 2)
+        x["monto_p10"], x["monto_p90"] = round(x["p10"] * precio, 2), round(x["p90"] * precio, 2)
+    return {"sku": sku, "canal": canal or None, "precio": round(precio, 2),
+            "historia": [{"periodo": a, "demanda": b, "monto": round(pesos_h.get(a, 0.0), 2)} for a, b in list(zip(periodos, hist))[-24:]],
+            "plan": plan_s, "metodo": p["filas"][0]["metodo"] if p["filas"] else None,
             "explicacion": explicacion}
 
 
@@ -130,6 +137,12 @@ async def series(texto: str = "", canal: str = "", abc: str = "", pagina: int = 
     FV = ForecastValor
     cols = (FV.sku,) if por_sku else (FV.sku, FV.canal)
     q = select(*cols, func.sum(FV.p50).label("tot")).where(FV.corrida_id == c.id)
+    if orden == "monto":      # pesos = piezas x precio real de 12 meses (o lista); se resuelve en SQL para ordenar y paginar
+        ult = ultimo_mes_cerrado()
+        real = (select(Venta.sku.label("sku"), (func.sum(Venta.monto) / func.nullif(func.sum(Venta.cantidad), 0)).label("pr"))
+                .where(Venta.periodo >= sumar_meses(ult, -11), Venta.periodo <= ult).group_by(Venta.sku).subquery())
+        q = (select(*cols, func.sum(FV.p50).label("tot"), func.sum(FV.p50 * func.coalesce(real.c.pr, Producto.precio, 0)).label("tot_monto"))
+             .select_from(FV).outerjoin(real, real.c.sku == FV.sku).outerjoin(Producto, Producto.sku == FV.sku).where(FV.corrida_id == c.id))
     permitidos = canales_de(u)
     if permitidos is not None:
         q = q.where(FV.canal.in_(list(permitidos)))
@@ -142,7 +155,10 @@ async def series(texto: str = "", canal: str = "", abc: str = "", pagina: int = 
         q = q.where(FV.sku.ilike(t) | FV.sku.in_(select(Producto.sku).where(Producto.descripcion.ilike(t))))
     q = q.group_by(*cols).having(func.sum(FV.p50) >= 0.5)
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar()
-    q = q.order_by(func.sum(FV.p50).desc(), FV.sku) if orden == "volumen" else q.order_by(*cols)
+    if orden == "monto":
+        q = q.order_by(func.sum(FV.p50 * func.coalesce(real.c.pr, Producto.precio, 0)).desc(), *cols)
+    else:
+        q = q.order_by(func.sum(FV.p50).desc(), FV.sku) if orden == "volumen" else q.order_by(*cols)
     por_pagina = max(10, min(200, por_pagina))
     claves = [tuple(r[:len(cols)]) for r in (await db.execute(q.offset((max(1, pagina) - 1) * por_pagina).limit(por_pagina))).all()]
     desde = sumar_meses(c.ultimo_mes_cerrado, 1)
@@ -152,6 +168,7 @@ async def series(texto: str = "", canal: str = "", abc: str = "", pagina: int = 
     filtro = {canal} if canal else permitidos
     filas = (await forecast.plan(db, canales=filtro, desde=desde, hasta=hasta, skus=skus, limite=100000))["filas"] if skus else []
     desc = {p.sku: p.descripcion for p in (await db.execute(select(Producto).where(Producto.sku.in_(skus)))).scalars()} if skus else {}
+    precio = await forecast.precios_reales(db)
     por = {}
     for f in filas:
         k = (f["sku"],) if por_sku else (f["sku"], f["canal"])
@@ -163,16 +180,22 @@ async def series(texto: str = "", canal: str = "", abc: str = "", pagina: int = 
         m = x["meses"].setdefault(f["periodo"], {"plan": 0.0, "p10": 0.0, "p50": 0.0, "p90": 0.0, "ajustado": False, "pendiente": None})
         for campo in ("plan", "p10", "p50", "p90"):
             m[campo] += float(f[campo] or 0)
+        m["monto"] = m.get("monto", 0.0) + float(f["plan"] or 0) * precio(f["sku"])
         m["ajustado"] = m["ajustado"] or f["ajustado"]
         if f["ajuste_pendiente"] is not None:
             m["pendiente"] = (m["pendiente"] or 0) + f["ajuste_pendiente"]
             x["pendientes"] += 1
         x["total"] += f["plan"] or 0
+        x["monto_total"] = x.get("monto_total", 0.0) + float(f["plan"] or 0) * precio(f["sku"])
+        x["precio"] = round(precio(f["sku"]), 2)
     salida = []
     for k in claves:
         if k in por:
             x = por[k]
             x["canales"] = sorted(x["canales"])
+            x["monto_total"] = round(x.get("monto_total", 0.0), 2)
+            for m in x["meses"].values():
+                m["monto"] = round(m.get("monto", 0.0), 2)
             if por_sku and len(x["canales"]) > 1:
                 x["metodo"] = None          # cada canal puede usar un metodo distinto
             salida.append(x)

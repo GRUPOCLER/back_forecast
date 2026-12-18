@@ -62,6 +62,37 @@ async def historia(db: AsyncSession, hasta: str = None, meses: int = MESES_HISTO
     return periodos, dict(series), dict(montos)
 
 
+async def _calcular_precios(db) -> dict:
+    hasta = ultimo_mes_cerrado()
+    desde = sumar_meses(hasta, -11)
+    q = select(Venta.sku, func.sum(Venta.monto), func.sum(Venta.cantidad)).where(and_(Venta.periodo >= desde, Venta.periodo <= hasta)).group_by(Venta.sku)
+    real = {s_: float(m) / float(c) for s_, m, c in (await db.execute(q)).all() if c and c > 0 and m and m > 0}
+    lista = {p.sku: float(p.precio or 0) for p in (await db.execute(select(Producto.sku, Producto.precio))).all()}
+    return {"real": real, "lista": lista}
+
+
+async def precios_reales(db):
+    """Regla unica para pasar piezas a pesos: precio promedio real facturado de los ultimos 12 meses (monto / piezas, ya con descuentos y
+    devoluciones); si el SKU no vendio en ese lapso, el precio de lista. Devuelve una funcion precio(sku)."""
+    from services import cache
+    d = await cache.memo("precios_reales", lambda: _calcular_precios(db))
+    return lambda sku: d["real"].get(sku) or d["lista"].get(sku, 0.0)
+
+
+async def monto_historia(db: AsyncSession, meses: int = 24, sku: str = None, canal: str = None, canales=None) -> dict:
+    """Pesos realmente facturados por periodo (ya netos de notas de credito). Devuelve {periodo: monto}."""
+    hasta = ultimo_mes_cerrado()
+    desde = sumar_meses(hasta, -(meses - 1))
+    q = select(Venta.periodo, func.sum(Venta.monto)).where(and_(Venta.periodo >= desde, Venta.periodo <= hasta))
+    if sku:
+        q = q.where(Venta.sku == sku)
+    if canal:
+        q = q.where(Venta.canal == canal)
+    if canales is not None:
+        q = q.where(Venta.canal.in_(list(canales)))
+    return {p: float(m or 0) for p, m in (await db.execute(q.group_by(Venta.periodo))).all()}
+
+
 async def correr(db: AsyncSession, usuario: str, h: int = HORIZONTE) -> dict:
     hasta = ultimo_mes_cerrado()
     periodos, series, montos = await historia(db, hasta)
@@ -456,10 +487,7 @@ async def vista_general(db, canales: set | None = None) -> dict:
     desde = sumar_meses(c.ultimo_mes_cerrado, 1)
     periodos = [sumar_meses(desde, k) for k in range(12)]
     filas = (await plan(db, canales=canales, desde=periodos[0], hasta=periodos[-1], limite=500000))["filas"]
-    from services import margen, cache
-    mg = (await cache.memo("margen", lambda: margen.calcular(db)))["skus"]
-    lista = {p.sku: float(p.precio or 0) for p in (await db.execute(select(Producto.sku, Producto.precio))).all()}
-    precio = lambda s_: (mg[s_]["venta"] / mg[s_]["piezas"]) if s_ in mg and mg[s_].get("piezas") else lista.get(s_, 0.0)
+    precio = await precios_reales(db)
     por = defaultdict(lambda: {"meses": defaultdict(float), "monto_meses": defaultdict(float), "p10": defaultdict(float), "p90": defaultdict(float), "skus": set()})
     for f in filas:
         v = float(f["plan"] or 0)

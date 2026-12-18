@@ -487,6 +487,22 @@ async def main():
             ok(pr["meses"][-1]["cobertura"] is not None, "cobertura del rango medida")
             rs = (await c.get("/api/reportes/resumen", headers=H)).json()
             ok(len(rs["plan"]) == 12 and len(rs["historia"]) == 24 and "Mayoreo" in rs["canales"], "resumen con historia, plan y canales")
+            # pesos y piezas juntos: lo facturado real y el plan a precio real de venta
+            tot_h = sum(x["monto"] for x in rs["monto_historia"])
+            from sqlalchemy import select as _sel, func as _fn
+            from database import AsyncSessionLocal as _ASL2
+            from models import Venta
+            async with _ASL2() as _db:
+                real_db = float((await _db.execute(_sel(_fn.sum(Venta.monto)).where(Venta.periodo >= rs["historia"][0]["periodo"], Venta.periodo <= ULT))).scalar() or 0)
+            ok(abs(tot_h - real_db) < 1.0, f"resumen: pesos reales = monto facturado ({tot_h:.0f} vs {real_db:.0f})")
+            ok(len(rs["historia_pesos"]) == 24 and len(rs["plan_pesos"]) == 12, "resumen trae historia y plan en pesos por canal")
+            ok(abs(sum(sum(v for k, v in f.items() if k != "periodo") for f in rs["plan_pesos"]) - rs["totales"]["monto_plan_12m"]) < 1.0, "pesos por canal suman el plan valorizado")
+            sm = (await c.get("/api/forecast/series?orden=monto&por_pagina=50", headers=H)).json()
+            ok(sm["series"] and all("monto_total" in x and "precio" in x for x in sm["series"]), "series trae pesos por serie")
+            mt = [x["monto_total"] for x in sm["series"]]
+            ok(mt == sorted(mt, reverse=True), "series ordenadas por pesos")
+            sd2 = (await c.get("/api/forecast/serie?sku=SEM-100", headers=H)).json()
+            ok(sd2["precio"] > 0 and "monto" in sd2["historia"][-1] and "monto" in sd2["plan"][0], "detalle del SKU con pesos en historia y plan")
             ax = (await c.get("/api/reportes/abc-xyz", headers=H)).json()
             ok(len(ax["celdas"]) == 9 and sum(c_["skus"] for c_ in ax["celdas"]) >= 3, "matriz ABC-XYZ de 9 celdas")
             inv = (await c.get("/api/reportes/inventario", headers=H)).json()
