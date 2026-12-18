@@ -2,8 +2,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db
 from models import Usuario
-from auth import lectura, canales_de
+from auth import lectura, canales_de, puede_canal
 from services import reportes, margen, forecast, cache, clientes
+from services import cumplimiento as cumplimiento_svc
 
 router = APIRouter()
 
@@ -18,6 +19,22 @@ async def resumen(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectu
 async def precision(db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
     c = canales_de(u)
     return await cache.memo(("precision", tuple(sorted(c)) if c else None), lambda: reportes.precision(db, c))
+
+
+@router.get("/cumplimiento")
+async def cumplimiento(fin: str = "", meses: int = 1, corte: str = "inicio", db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    """Plan (forecast oficial + ajustes aprobados) contra lo facturado, por canal: piezas, pesos y mezcla de productos."""
+    if corte not in ("inicio", "final"):
+        raise HTTPException(422, "corte debe ser inicio o final")
+    c = canales_de(u)
+    return await cache.memo(("cumplimiento", fin, meses, corte, tuple(sorted(c)) if c else None), lambda: cumplimiento_svc.resumen(db, fin or None, meses, corte, c))
+
+
+@router.get("/cumplimiento/detalle")
+async def cumplimiento_detalle(canal: str, fin: str = "", meses: int = 1, corte: str = "inicio", db: AsyncSession = Depends(get_db), u: Usuario = Depends(lectura)):
+    if not puede_canal(u, canal):
+        raise HTTPException(403, "No tienes acceso a ese canal.")
+    return await cumplimiento_svc.detalle(db, canal, fin or None, meses, corte)
 
 
 @router.get("/inventario")

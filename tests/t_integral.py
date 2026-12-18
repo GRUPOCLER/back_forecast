@@ -479,7 +479,7 @@ async def main():
                 await db.commit()
             from services import cache as _cache
             _cache.limpiar()
-            for r in ("resumen", "precision", "inventario", "perdidas", "abc-xyz"):
+            for r in ("resumen", "precision", "inventario", "perdidas", "abc-xyz", "cumplimiento"):
                 x = await c.get(f"/api/reportes/{r}", headers=H)
                 ok(x.status_code == 200 and x.json().get("lecturas"), f"reporte {r} con lecturas {x.text[:160]}")
             pr = (await c.get("/api/reportes/precision", headers=H)).json()
@@ -503,6 +503,8 @@ async def main():
             ok(mt == sorted(mt, reverse=True), "series ordenadas por pesos")
             sd2 = (await c.get("/api/forecast/serie?sku=SEM-100", headers=H)).json()
             ok(sd2["precio"] > 0 and "monto" in sd2["historia"][-1] and "monto" in sd2["plan"][0], "detalle del SKU con pesos en historia y plan")
+            cd = (await c.get("/api/reportes/cumplimiento/detalle?canal=Mayoreo", headers=H)).json()
+            ok(cd["canal"] == "Mayoreo" and "filas" in cd, "detalle de cumplimiento por canal")
             ax = (await c.get("/api/reportes/abc-xyz", headers=H)).json()
             ok(len(ax["celdas"]) == 9 and sum(c_["skus"] for c_ in ax["celdas"]) >= 3, "matriz ABC-XYZ de 9 celdas")
             inv = (await c.get("/api/reportes/inventario", headers=H)).json()
